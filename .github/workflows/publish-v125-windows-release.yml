@@ -15,11 +15,21 @@ jobs:
   publish-installer:
     name: Rebuild, verify, and publish Windows installer
     runs-on: ubuntu-22.04
+    env:
+      SOURCE_SHA: fdb72e69ce8351ee25ebf4e425a9e382ae018f94
     steps:
       - name: Check out the exact source commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: fdb72e69ce8351ee25ebf4e425a9e382ae018f94
+
+      - name: Verify checked-out source revision
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          echo "Building source commit: $actual"
+          test "$actual" = "$SOURCE_SHA"
+          echo "Verified exact requested source commit $SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -69,12 +79,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.2.5
-          target_commitish: ${{ github.sha }}
+          target_commitish: fdb72e69ce8351ee25ebf4e425a9e382ae018f94
           name: Vespera Client v1.2.5
           body: |
             Windows x64 installer for Vespera Client v1.2.5.
 
-            Rebuilt and artifact-verified from source commit ${{ github.sha }} on GitHub-hosted infrastructure. Published installer SHA-256: ${{ steps.verify.outputs.sha256 }}. The output may differ byte-for-byte from earlier builds because generated defaults embed build-host timestamps and environment metadata.
+            Rebuilt and artifact-verified from source commit fdb72e69ce8351ee25ebf4e425a9e382ae018f94 on GitHub-hosted infrastructure. Published installer SHA-256: ${{ steps.verify.outputs.sha256 }}. The output may differ byte-for-byte from earlier builds because generated defaults embed build-host timestamps and environment metadata.
 
             Windows runtime launch and main-menu arrival have not been tested.
           files: |
