@@ -1602,7 +1602,7 @@ public:
         return manifest;
     }
 
-    std::map<std::string, InstalledFabricMod> scanInstanceMods(const fs::path& instanceDir) const {
+    std::map<std::string, InstalledFabricMod> scanInstanceMods(const fs::path& instanceDir) {
         std::map<std::string, InstalledFabricMod> found;
         const fs::path modsDir = instanceDir / "mods";
         std::error_code ec;
