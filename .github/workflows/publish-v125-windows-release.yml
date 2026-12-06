@@ -16,12 +16,12 @@ jobs:
     name: Rebuild, verify, and publish Windows installer
     runs-on: ubuntu-22.04
     env:
-      SOURCE_SHA: fdb72e69ce8351ee25ebf4e425a9e382ae018f94
+      SOURCE_SHA: 86f866965abe51aefa7688c27012bc6e0e3559b9
     steps:
       - name: Check out the exact source commit
         uses: actions/checkout@v4
         with:
-          ref: fdb72e69ce8351ee25ebf4e425a9e382ae018f94
+          ref: 86f866965abe51aefa7688c27012bc6e0e3559b9
 
       - name: Verify checked-out source revision
         shell: bash
@@ -79,12 +79,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.2.5
-          target_commitish: fdb72e69ce8351ee25ebf4e425a9e382ae018f94
+          target_commitish: 86f866965abe51aefa7688c27012bc6e0e3559b9
           name: Vespera Client v1.2.5
           body: |
             Windows x64 installer for Vespera Client v1.2.5.
 
-            Rebuilt and artifact-verified from source commit fdb72e69ce8351ee25ebf4e425a9e382ae018f94 on GitHub-hosted infrastructure. Published installer SHA-256: ${{ steps.verify.outputs.sha256 }}. The output may differ byte-for-byte from earlier builds because generated defaults embed build-host timestamps and environment metadata.
+            Rebuilt and artifact-verified from source commit 86f866965abe51aefa7688c27012bc6e0e3559b9 on GitHub-hosted infrastructure. Published installer SHA-256: ${{ steps.verify.outputs.sha256 }}. The output may differ byte-for-byte from earlier builds because generated defaults embed build-host timestamps and environment metadata.
 
             Windows runtime launch and main-menu arrival have not been tested.
           files: |
