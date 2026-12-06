@@ -3,6 +3,7 @@
 #include "native_classifier.hpp"
 #include "launch_command.hpp"
 #include "launch_diagnostics.hpp"
+#include "maven_dependency_resolution.hpp"
 #include "webview/webview.h"
 #include "nlohmann/json.hpp"
 
@@ -1200,12 +1201,27 @@ public:
                         }
                     }
                     if (complete && record.contains("verifiedLibraryIntegrity") && record["verifiedLibraryIntegrity"].is_array()) {
+                        std::vector<vespera::MavenDependencyRef> installedDependencies;
                         for (const auto& artifact : record["verifiedLibraryIntegrity"]) {
                             if (!artifact.is_object()) { complete = false; break; }
                             const std::string rel = artifact.value("path", "");
                             const std::string requiredEntry = artifact.value("requiredEntry", "");
+                            const std::string coordinate = artifact.value("coordinate", "");
+                            const std::string source = artifact.value("source", "");
                             fs::path libraryPath = getGameRootDir() / fs::u8path(rel);
                             if (rel.empty() || !is_valid_jar_archive(libraryPath, requiredEntry)) { complete = false; break; }
+                            vespera::MavenIdentity identity;
+                            if (!coordinate.empty() && vespera::parse_maven_identity(coordinate, identity)) {
+                                installedDependencies.push_back({coordinate, source});
+                            }
+                        }
+                        if (complete && !installedDependencies.empty()) {
+                            try {
+                                const auto resolution = vespera::resolve_maven_dependencies(installedDependencies);
+                                if (resolution.selectedIndices.size() != installedDependencies.size()) complete = false;
+                            } catch (...) {
+                                complete = false;
+                            }
                         }
                     }
                     if (complete) return "ready";
@@ -2050,6 +2066,44 @@ public:
                     }
                 }
             }
+        }
+
+        std::vector<vespera::MavenDependencyRef> dependencyRefs;
+        std::vector<size_t> dependencyPlanIndices;
+        for (size_t i = 0; i < plan.size(); ++i) {
+            if (plan[i].kind == "library" || plan[i].kind == "fabric_lib") {
+                dependencyRefs.push_back({plan[i].coordinate, plan[i].source});
+                dependencyPlanIndices.push_back(i);
+            }
+        }
+        try {
+            const auto resolution = vespera::resolve_maven_dependencies(dependencyRefs);
+            std::set<size_t> selectedPlanIndices;
+            for (const size_t selectedRef : resolution.selectedIndices) selectedPlanIndices.insert(dependencyPlanIndices.at(selectedRef));
+            std::vector<ItemPlan> mediatedPlan;
+            for (size_t i = 0; i < plan.size(); ++i) {
+                const auto& item = plan[i];
+                if ((item.kind == "library" || item.kind == "fabric_lib") && !selectedPlanIndices.count(i)) continue;
+                mediatedPlan.push_back(item);
+            }
+            plan.swap(mediatedPlan);
+            for (const auto& replacement : resolution.replacementMessages) {
+                appendLog("[LibraryResolver] mediated inherited dependency: " + replacement);
+            }
+            verifiedLibs = json::array();
+            verifiedLibraryFiles = json::array();
+            for (const auto& item : plan) {
+                if (item.kind == "library" || item.kind == "fabric_lib" || item.kind == "native_jar") {
+                    verifiedLibraryFiles.push_back(item.dest.lexically_relative(gameRoot).generic_string());
+                }
+                if (item.kind == "library" || item.kind == "fabric_lib") {
+                    verifiedLibs.push_back(item.dest.lexically_relative(libRoot).generic_string());
+                }
+            }
+        } catch (const std::exception& ex) {
+            const std::string err = std::string("Could not resolve Minecraft/Fabric Maven dependency graph: ") + ex.what();
+            updateDlState("failed", err, 0, err);
+            throw std::runtime_error(err);
         }
 
         std::vector<ItemPlan> deduplicatedPlan;
@@ -3871,6 +3925,27 @@ public:
                     break;
                 }
             }
+            std::vector<fs::path> classpathJars;
+            std::istringstream classpathStream(classPath);
+            std::string classpathEntry;
+            while (std::getline(classpathStream, classpathEntry, ';')) {
+                if (!classpathEntry.empty()) classpathJars.push_back(fs::u8path(classpathEntry));
+            }
+            json classpathValidation = {{"status", "passed"}, {"jarCount", classpathJars.size()}, {"duplicateClasses", json::array()}};
+            try {
+                const auto duplicateClasses = vespera::native_zip::find_duplicate_classes(classpathJars);
+                for (const auto& duplicate : duplicateClasses) {
+                    classpathValidation["duplicateClasses"].push_back({
+                        {"class", duplicate.classEntry},
+                        {"firstJar", wide_to_utf8(duplicate.firstJar.wstring())},
+                        {"secondJar", wide_to_utf8(duplicate.secondJar.wstring())}
+                    });
+                }
+                if (!duplicateClasses.empty()) classpathValidation["status"] = "failed";
+            } catch (const std::exception& ex) {
+                classpathValidation["status"] = "error";
+                classpathValidation["error"] = ex.what();
+            }
             json launchRecord = {
                 {"attemptId", launchAttemptId}, {"attemptedAt", iso_timestamp_now()},
                 {"version", mcVer}, {"loader", loader},
@@ -3881,7 +3956,8 @@ public:
                 {"workingDirectory", wide_to_utf8(instDir.wstring())},
                 {"nativeLibraryPathArgument", wide_to_utf8(lastMcNativeDir.wstring())},
                 {"nativeDirectoryExists", fs::is_directory(lastMcNativeDir)},
-                {"classPath", classPath}, {"commandLineRedacted", wide_to_utf8(safeCommandLine)},
+                {"classPath", classPath}, {"classpathValidation", classpathValidation},
+                {"commandLineRedacted", wide_to_utf8(safeCommandLine)},
                 {"argumentCount", commandArgs.size()}, {"environment", "inherited from launcher"},
                 {"processCreation", "not_attempted"}, {"processCreationWin32Error", nullptr},
                 {"pid", nullptr}, {"exitCode", nullptr}, {"outcome", "preparing_process_creation"},
@@ -3890,6 +3966,23 @@ public:
             };
             if (!write_text_atomic(fs::u8path(lastMcDiagnosticPath), launchRecord.dump(2))) {
                 appendLog("[Launch] Could not write pre-launch diagnostic file " + lastMcDiagnosticPath);
+            }
+            if (classpathValidation.value("status", "error") != "passed") {
+                std::string message = "Runtime classpath validation " + classpathValidation.value("status", "error") + ". ";
+                if (classpathValidation.contains("duplicateClasses") && classpathValidation["duplicateClasses"].is_array() &&
+                    !classpathValidation["duplicateClasses"].empty()) {
+                    const auto& finding = classpathValidation["duplicateClasses"][0];
+                    message += "Duplicate class " + finding.value("class", "<unknown>") + " occurs in " +
+                        finding.value("firstJar", "<unknown JAR>") + " and " + finding.value("secondJar", "<unknown JAR>") + ".";
+                } else {
+                    message += classpathValidation.value("error", "Unable to verify runtime JAR contents.");
+                }
+                launchRecord["outcome"] = "classpath_validation_failed";
+                launchRecord["failureStage"] = "runtime_classpath_validation";
+                launchRecord["failureReason"] = message;
+                write_text_atomic(fs::u8path(lastMcDiagnosticPath), launchRecord.dump(2));
+                appendLog("[Launch] " + message + " Diagnostic: " + lastMcDiagnosticPath);
+                throw std::runtime_error(message);
             }
             { std::ofstream touch(lastMcStdoutPath, std::ios::binary | std::ios::trunc); }
             { std::ofstream touch(lastMcStderrPath, std::ios::binary | std::ios::trunc); }

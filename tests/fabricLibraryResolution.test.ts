@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MinecraftLauncherService, mavenCoordToRelPath, parseMavenCoordinate } from '../server/minecraftLauncherService';
+import {
+  findDuplicateClassesInRuntimeJars,
+  MinecraftLauncherService,
+  mavenCoordToRelPath,
+  parseMavenCoordinate,
+} from '../server/minecraftLauncherService';
 
 const roots: string[] = [];
 const sha1 = (data: Buffer | string) => crypto.createHash('sha1').update(data).digest('hex');
@@ -79,6 +84,18 @@ const settings = (gameDataDir: string) => ({
 });
 
 describe('Fabric/Mojang Maven library resolution', () => {
+  it('scans actual runtime JAR central directories and identifies both duplicate-class owners', () => {
+    const root = tempDir();
+    const asm96 = path.join(root, 'asm-9.6.jar');
+    const asm971 = path.join(root, 'asm-9.7.1.jar');
+    fs.writeFileSync(asm96, makeZip([{ name: 'org/objectweb/asm/ClassReader.class', bytes: Buffer.from('9.6') }]));
+    fs.writeFileSync(asm971, makeZip([{ name: 'org/objectweb/asm/ClassReader.class', bytes: Buffer.from('9.7.1') }]));
+    expect(findDuplicateClassesInRuntimeJars([asm96, asm971])).toEqual([{
+      className: 'org/objectweb/asm/ClassReader.class',
+      jars: [asm96, asm971],
+    }]);
+  });
+
   it('parses classifiers and explicit Maven extensions while rejecting unsafe coordinates', () => {
     expect(mavenCoordToRelPath('org.lwjgl:lwjgl:3.3.3:natives-windows')).toBe(
       'org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar',
@@ -102,13 +119,37 @@ describe('Fabric/Mojang Maven library resolution', () => {
     const intermediaryJar = makeZip([{ name: 'mappings/mappings.tiny', bytes: Buffer.from('tiny v2') }]);
     const checksumJar = makeZip([{ name: 'example/Checksum.class', bytes: Buffer.from('checksum') }]);
     const checksum = sha1(checksumJar);
+    const asmCoreJar = makeZip([{ name: 'org/objectweb/asm/ClassReader.class', bytes: Buffer.from('asm-core') }]);
+    const asmModules = [
+      'asm', 'asm-analysis', 'asm-commons', 'asm-tree', 'asm-util',
+    ].map((artifact) => ({
+      coordinate: `org.ow2.asm:${artifact}:9.7.1`,
+      jar: makeZip([{ name: artifact === 'asm'
+        ? 'org/objectweb/asm/ClassReader.class'
+        : `org/objectweb/asm/${artifact}/ModuleMarker.class`, bytes: Buffer.from(artifact) }]),
+    }));
     const repo = 'https://maven.fabricmc.net/';
     const coordinates = [
       { name: 'net.fabricmc:fabric-loader:0.16.10', url: repo },
       { name: `net.fabricmc:intermediary:${versionId}`, url: repo },
       { name: 'net.fabricmc:fabric-loader:0.16.10', url: repo }, // duplicate profile entry must resolve once
       { name: 'com.example:checksum-library:1.0.0', url: repo, sha1: checksum },
+      ...asmModules.map(({ coordinate }) => ({ name: coordinate, url: repo })),
     ];
+    const mojLibraries = [{
+      name: 'org.lwjgl:lwjgl:3.3.3',
+      downloads: { artifact: { path: 'org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar', url: 'https://mock.test/mojang-lwjgl.jar', sha1: sha1(mojLibrary), size: mojLibrary.length } },
+    }, {
+      name: 'org.example:legacy-library:2.1.0',
+      url: 'https://repo.mojang.test/maven/',
+      downloads: { artifact: { path: 'org/example/legacy-library/2.1.0/legacy-library-2.1.0.jar', size: mojLegacyLibrary.length } },
+    }];
+    if (versionId === '1.21.4') {
+      mojLibraries.push({
+        name: 'org.ow2.asm:asm:9.6',
+        downloads: { artifact: { path: 'org/ow2/asm/asm/9.6/asm-9.6.jar', url: 'https://mock.test/mojang-asm-9.6.jar', sha1: sha1(asmCoreJar), size: asmCoreJar.length } },
+      } as (typeof mojLibraries)[number]);
+    }
     const profileBytes = Buffer.from(JSON.stringify({
       id: `${versionId}-fabric-0.16.10`,
       inheritsFrom: versionId,
@@ -122,14 +163,7 @@ describe('Fabric/Mojang Maven library resolution', () => {
       javaVersion: { majorVersion: versionId === '1.21.4' ? 21 : 17 },
       downloads: { client: { url: `https://mock.test/${versionId}.jar`, sha1: sha1(clientJar), size: clientJar.length } },
       assetIndex: { id: `assets-${versionId}`, url: `https://mock.test/${versionId}-assets.json`, sha1: sha1(assetIndex), size: assetIndex.length },
-      libraries: [{
-        name: 'org.lwjgl:lwjgl:3.3.3',
-        downloads: { artifact: { path: 'org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar', url: 'https://mock.test/mojang-lwjgl.jar', sha1: sha1(mojLibrary), size: mojLibrary.length } },
-      }, {
-        name: 'org.example:legacy-library:2.1.0',
-        url: 'https://repo.mojang.test/maven/',
-        downloads: { artifact: { path: 'org/example/legacy-library/2.1.0/legacy-library-2.1.0.jar', size: mojLegacyLibrary.length } },
-      }],
+      libraries: mojLibraries,
     }));
     const versionMetadataUrl = `https://mock.test/meta/${versionId}.json`;
     const profileUrl = `https://meta.fabricmc.net/v2/versions/loader/${versionId}/0.16.10/profile/json`;
@@ -140,6 +174,10 @@ describe('Fabric/Mojang Maven library resolution', () => {
       [loaderArtifactUrl, loaderJar],
       [`${repo}net/fabricmc/intermediary/${versionId}/intermediary-${versionId}.jar`, intermediaryJar],
       [`${repo}com/example/checksum-library/1.0.0/checksum-library-1.0.0.jar`, checksumJar],
+      ...asmModules.map(({ coordinate, jar }) => {
+        const [group, artifact, version] = coordinate.split(':');
+        return [`${repo}${group.replaceAll('.', '/')}/${artifact}/${version}/${artifact}-${version}.jar`, jar] as const;
+      }),
     ]);
 
     const fetchImpl: typeof fetch = async (input) => {
@@ -152,6 +190,7 @@ describe('Fabric/Mojang Maven library resolution', () => {
       if (url === `https://mock.test/${versionId}-assets.json`) return new Response(new Uint8Array(assetIndex), { status: 200 });
       if (url === `https://mock.test/${versionId}.jar`) return new Response(new Uint8Array(clientJar), { status: 200 });
       if (url === 'https://mock.test/mojang-lwjgl.jar') return new Response(new Uint8Array(mojLibrary), { status: 200 });
+      if (url === 'https://mock.test/mojang-asm-9.6.jar') return new Response(new Uint8Array(asmCoreJar), { status: 200 });
       if (url === 'https://repo.mojang.test/maven/org/example/legacy-library/2.1.0/legacy-library-2.1.0.jar') return new Response(new Uint8Array(mojLegacyLibrary), { status: 200 });
       if (url === profileUrl) return new Response(new Uint8Array(profileBytes), { status: 200 });
       const artifact = artifactBodies.get(url);
@@ -181,10 +220,13 @@ describe('Fabric/Mojang Maven library resolution', () => {
     const intermediaryRel = mavenCoordToRelPath(`net.fabricmc:intermediary:${versionId}`);
     const checksumRel = mavenCoordToRelPath('com.example:checksum-library:1.0.0');
     const mojLegacyRel = mavenCoordToRelPath('org.example:legacy-library:2.1.0');
+    const asm96Rel = mavenCoordToRelPath('org.ow2.asm:asm:9.6');
+    const asm971Rels = asmModules.map(({ coordinate }) => mavenCoordToRelPath(coordinate));
     expect(receipt.loader).toBe('fabric');
     expect(receipt.javaMajor).toBe(versionId === '1.21.4' ? 21 : 17);
     expect(new Set(receipt.verifiedLibraries).size).toBe(receipt.verifiedLibraries.length);
-    expect(receipt.verifiedLibraries).toEqual(expect.arrayContaining([loaderRel, intermediaryRel, checksumRel, mojLegacyRel]));
+    expect(receipt.verifiedLibraries).toEqual(expect.arrayContaining([loaderRel, intermediaryRel, checksumRel, mojLegacyRel, ...asm971Rels]));
+    if (versionId === '1.21.4') expect(receipt.verifiedLibraries).not.toContain(asm96Rel);
     expect(artifactUrls.filter((url) => url.includes('/fabric-loader/'))).toHaveLength(2); // one malformed body retried; duplicate profile entry deduplicated
     expect(receipt.verifiedHashes?.[path.join('libraries', checksumRel)]).toBe(checksum);
     expect(receipt.verifiedHashes?.[path.join('libraries', loaderRel)]).toBeUndefined(); // no checksum was published in the profile
@@ -192,5 +234,22 @@ describe('Fabric/Mojang Maven library resolution', () => {
     expect(fs.existsSync(path.join(gameDataDir, 'libraries', loaderRel))).toBe(true);
     expect(fs.existsSync(path.join(gameDataDir, 'libraries', mojLegacyRel))).toBe(true);
     expect(service.getVersionInstallStatus(versionId, gameDataDir)).toBe('ready');
+    if (versionId === '1.21.4') {
+      const staleAsmPath = path.join(gameDataDir, 'libraries', asm96Rel);
+      fs.mkdirSync(path.dirname(staleAsmPath), { recursive: true });
+      fs.writeFileSync(staleAsmPath, asmCoreJar);
+      const receiptPath = path.join(gameDataDir, 'versions', versionId, 'vespera-install-receipt.json');
+      const staleReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+      staleReceipt.verifiedLibraries.push(asm96Rel);
+      staleReceipt.verifiedLibraryIntegrity.push({
+        path: path.join('libraries', asm96Rel),
+        source: 'Mojang',
+        coordinate: 'org.ow2.asm:asm:9.6',
+      });
+      fs.writeFileSync(receiptPath, JSON.stringify(staleReceipt));
+      expect(service.getVersionInstallStatus(versionId, gameDataDir)).toBe('partially_downloaded');
+      // Legacy valid artifact remains available on disk; the repaired receipt will exclude it from classpath.
+      expect(fs.existsSync(staleAsmPath)).toBe(true);
+    }
   });
 });

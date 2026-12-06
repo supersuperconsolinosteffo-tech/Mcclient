@@ -28,6 +28,10 @@ import {
   type RawMojangManifestV2,
 } from '../shared/versionCatalog';
 import { synthesizeJvmArguments } from '../shared/performanceEngine';
+import {
+  findDuplicateClasses as findDuplicateClassEntries,
+  resolveMavenDependencyConflicts,
+} from '../shared/mavenDependencyResolution';
 
 export interface MojangRule {
   action: 'allow' | 'disallow';
@@ -258,6 +262,48 @@ function validateJarArchive(bytes: Buffer, expectedEntry?: string): boolean {
     cursor = recordEnd;
   }
   return cursor <= centralOffset + centralSize && (!expectedEntry || found);
+}
+
+function readJarClassEntries(jarPath: string): string[] {
+  const bytes = fs.readFileSync(jarPath);
+  if (!validateJarArchive(bytes)) throw new Error(`Runtime classpath entry is not a valid JAR: ${jarPath}`);
+  const minOffset = Math.max(0, bytes.length - 65_557);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= minOffset; i--) {
+    if (bytes.readUInt32LE(i) === 0x06054b50 && i + 22 + bytes.readUInt16LE(i + 20) === bytes.length) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error(`Runtime classpath ZIP end record is missing: ${jarPath}`);
+  const count = bytes.readUInt16LE(eocd + 10);
+  const centralSize = bytes.readUInt32LE(eocd + 12);
+  const centralOffset = bytes.readUInt32LE(eocd + 16);
+  if (count === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff || centralOffset + centralSize > eocd) {
+    throw new Error(`Unsupported or malformed ZIP central directory in runtime classpath JAR: ${jarPath}`);
+  }
+  const classEntries: string[] = [];
+  let cursor = centralOffset;
+  for (let index = 0; index < count; index++) {
+    if (cursor + 46 > eocd || bytes.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error(`Malformed ZIP central directory in runtime classpath JAR: ${jarPath}`);
+    }
+    const nameLength = bytes.readUInt16LE(cursor + 28);
+    const extraLength = bytes.readUInt16LE(cursor + 30);
+    const commentLength = bytes.readUInt16LE(cursor + 32);
+    const end = cursor + 46 + nameLength + extraLength + commentLength;
+    if (end > centralOffset + centralSize) throw new Error(`Truncated ZIP directory in runtime classpath JAR: ${jarPath}`);
+    const name = bytes.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+    if (name.endsWith('.class')) classEntries.push(name);
+    cursor = end;
+  }
+  if (cursor !== centralOffset + centralSize) throw new Error(`ZIP directory size/count mismatch in runtime classpath JAR: ${jarPath}`);
+  return classEntries;
+}
+
+/** Scans real runtime JARs for duplicate classes, not only Maven coordinate collisions. */
+export function findDuplicateClassesInRuntimeJars(jarPaths: readonly string[]) {
+  return findDuplicateClassEntries(jarPaths.map((jarPath) => ({
+    jarPath,
+    classEntries: readJarClassEntries(jarPath),
+  })));
 }
 
 function validateFabricProfileBytes(bytes: Buffer): boolean {
@@ -536,7 +582,25 @@ export class MinecraftLauncherService {
         const metaBytes = fs.readFileSync(metaPath);
         const parsedMeta: unknown = JSON.parse(metaBytes.toString('utf8'));
         const verifiedMetadata = this.readVerifiedCachedVersionMetadata(versionId, metaPath, this.cachedDescriptors.find((entry) => entry.id === versionId));
-        if (verifiedMetadata && receipt.clientJarSha1 && fs.statSync(jarPath).size > 0 &&
+        let resolvedDependencyReceipt = true;
+        if (receipt.verifiedLibraryIntegrity?.length) {
+          try {
+            const declared: Array<{ coordinate: string; source: string }> = [];
+            for (const artifact of receipt.verifiedLibraryIntegrity) {
+              if (!artifact.coordinate || !artifact.source) continue;
+              try {
+                parseMavenCoordinate(artifact.coordinate);
+                declared.push({ coordinate: artifact.coordinate, source: artifact.source });
+              } catch {
+                // Client artifact labels are recorded in the same integrity table but are not Maven coordinates.
+              }
+            }
+            resolvedDependencyReceipt = resolveMavenDependencyConflicts(declared).dependencies.length === declared.length;
+          } catch {
+            resolvedDependencyReceipt = false;
+          }
+        }
+        if (resolvedDependencyReceipt && verifiedMetadata && receipt.clientJarSha1 && fs.statSync(jarPath).size > 0 &&
             sha1File(jarPath).toLowerCase() === receipt.clientJarSha1.toLowerCase() &&
             validateVersionMetadata(parsedMeta, versionId) &&
             receipt.verifiedLibraries.every((rel) => {
@@ -1377,7 +1441,7 @@ export class MinecraftLauncherService {
               validateJar: true,
               excludePrefixes: lib.extract?.exclude,
             });
-            verifiedLibraryRelPaths.push(natRel);
+            // Native classifier JARs are extracted into java.library.path and must not enter the JVM classpath.
           }
         }
       }
@@ -1506,6 +1570,31 @@ export class MinecraftLauncherService {
           });
           verifiedLibraryRelPaths.push(relPath);
         }
+      }
+
+      // Fabric's version JSON inherits Minecraft libraries. Mediate same Maven identities with
+      // the loader profile as the overlay (standard version-profile semantics), so inherited
+      // artifacts cannot coexist with the loader's selected version on the runtime classpath.
+      const classpathDependencies = planned.filter(
+        (item) => (item.kind === 'library' || item.kind === 'fabric_lib') && Boolean(item.coordinate),
+      );
+      const dependencyResolution = resolveMavenDependencyConflicts(
+        classpathDependencies.map((item) => ({ ...item, coordinate: item.coordinate!, source: item.source || 'Mojang' })),
+      );
+      const selectedCoordinates = new Set(dependencyResolution.dependencies.map((item) => item.destPath));
+      for (let i = planned.length - 1; i >= 0; i--) {
+        const item = planned[i];
+        if ((item.kind === 'library' || item.kind === 'fabric_lib') && item.coordinate && !selectedCoordinates.has(item.destPath)) {
+          planned.splice(i, 1);
+        }
+      }
+      verifiedLibraryRelPaths.splice(0, verifiedLibraryRelPaths.length,
+        ...planned
+          .filter((item) => item.kind === 'library' || item.kind === 'fabric_lib')
+          .map((item) => path.relative(librariesRoot, item.destPath).split(path.sep).join('/')),
+      );
+      for (const replacement of dependencyResolution.replaced) {
+        console.info(`[LibraryResolver] mediated ${replacement.omitted.coordinate} (${replacement.omitted.source}) -> ${replacement.selected.coordinate} (${replacement.selected.source})`);
       }
 
       // Collapse duplicate coordinates before scheduling downloads. Conflicting hashes or unresolved
@@ -2409,6 +2498,17 @@ export class MinecraftLauncherService {
       throw new Error(
         `Launch blocked by pre-flight checks: ${prep.warnings.join(' | ') || 'not ready'}`
       );
+    }
+
+    const classpathIndex = prep.jvmArguments.indexOf('-cp');
+    if (classpathIndex < 0 || !prep.jvmArguments[classpathIndex + 1]) {
+      throw new Error('Launch blocked: JVM argument metadata has no runtime classpath (-cp).');
+    }
+    const runtimeJars = prep.jvmArguments[classpathIndex + 1].split(path.delimiter).filter(Boolean);
+    const duplicateClasses = findDuplicateClassesInRuntimeJars(runtimeJars);
+    if (duplicateClasses.length) {
+      const conflict = duplicateClasses[0];
+      throw new Error(`Launch blocked by duplicate runtime class ${conflict.className}: ${conflict.jars[0]} and ${conflict.jars[1]}.`);
     }
 
     // Inject real access token ONLY in memory for online_authenticated; use '0' for offline_singleplayer

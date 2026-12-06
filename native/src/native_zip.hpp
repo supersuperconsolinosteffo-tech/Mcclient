@@ -204,4 +204,66 @@ inline ArchiveInfo extract_dlls(const fs::path& archive, const fs::path& destina
     }
     return info;
 }
+
+struct DuplicateClassFinding {
+    std::string classEntry;
+    fs::path firstJar;
+    fs::path secondJar;
+};
+
+// Inspect JAR central directories without extracting or modifying cached artifacts.
+// Reports duplicate runtime class entries generically, regardless of Maven group/artifact.
+inline std::vector<DuplicateClassFinding> find_duplicate_classes(const std::vector<fs::path>& jars,
+                                                                  size_t maxFindings = 32) {
+    std::map<std::string, fs::path> firstOwner;
+    std::vector<DuplicateClassFinding> findings;
+    for (const auto& jar : jars) {
+        std::ifstream in(jar, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot inspect runtime classpath JAR: " + jar.u8string());
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+        if (in.bad() || bytes.size() < 22 || bytes.size() > 1024ULL * 1024 * 1024) {
+            throw std::runtime_error("invalid or oversized runtime classpath JAR: " + jar.u8string());
+        }
+        const size_t minEocd = bytes.size() > 65557 ? bytes.size() - 65557 : 0;
+        size_t eocd = std::string::npos;
+        for (size_t pos = bytes.size() - 22;; --pos) {
+            if (u32(bytes, pos) == 0x06054b50 && pos + 22ULL + u16(bytes, pos + 20) == bytes.size()) { eocd = pos; break; }
+            if (pos == minEocd) break;
+        }
+        if (eocd == std::string::npos) throw std::runtime_error("runtime classpath file is not a valid ZIP/JAR: " + jar.u8string());
+        const uint16_t disk = u16(bytes, eocd + 4), centralDisk = u16(bytes, eocd + 6);
+        const uint16_t diskEntries = u16(bytes, eocd + 8), count = u16(bytes, eocd + 10);
+        const uint32_t centralSize = u32(bytes, eocd + 12), centralOffset = u32(bytes, eocd + 16);
+        if (disk || centralDisk || diskEntries != count || count == 0xffff || centralSize == 0xffffffff || centralOffset == 0xffffffff ||
+            static_cast<uint64_t>(centralOffset) + centralSize > eocd) {
+            throw std::runtime_error("unsupported or malformed ZIP central directory in runtime classpath JAR: " + jar.u8string());
+        }
+        size_t cursor = centralOffset;
+        for (uint16_t i = 0; i < count; ++i) {
+            if (cursor + 46 > eocd || u32(bytes, cursor) != 0x02014b50) {
+                throw std::runtime_error("malformed ZIP central entry in runtime classpath JAR: " + jar.u8string());
+            }
+            const uint16_t nameLen = u16(bytes, cursor + 28), extraLen = u16(bytes, cursor + 30), commentLen = u16(bytes, cursor + 32);
+            const uint64_t end = static_cast<uint64_t>(cursor) + 46 + nameLen + extraLen + commentLen;
+            if (end > static_cast<uint64_t>(centralOffset) + centralSize) {
+                throw std::runtime_error("truncated ZIP central entry in runtime classpath JAR: " + jar.u8string());
+            }
+            std::string name(reinterpret_cast<const char*>(bytes.data() + cursor + 46), nameLen);
+            cursor = static_cast<size_t>(end);
+            if (name.size() < 7 || name.compare(name.size() - 6, 6, ".class") != 0 ||
+                name == "module-info.class" || (name.size() >= 17 && name.compare(name.size() - 17, 17, "/module-info.class") == 0)) continue;
+            if (name.rfind("META-INF/versions/", 0) == 0) {
+                const size_t versionEnd = name.find('/', 18);
+                if (versionEnd != std::string::npos && versionEnd + 1 < name.size()) name.erase(0, versionEnd + 1);
+            }
+            auto owner = firstOwner.find(name);
+            if (owner == firstOwner.end()) firstOwner.emplace(name, jar);
+            else if (owner->second != jar && findings.size() < maxFindings) findings.push_back({name, owner->second, jar});
+        }
+        if (cursor != static_cast<uint64_t>(centralOffset) + centralSize) {
+            throw std::runtime_error("ZIP central directory size/count mismatch in runtime classpath JAR: " + jar.u8string());
+        }
+    }
+    return findings;
+}
 } // namespace vespera::native_zip
