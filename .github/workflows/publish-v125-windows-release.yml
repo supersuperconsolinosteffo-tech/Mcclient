@@ -16,12 +16,12 @@ jobs:
     name: Rebuild, verify, and publish Windows installer
     runs-on: ubuntu-22.04
     env:
-      SOURCE_SHA: 213f2734eb6c4917d49c2b6709ecc931d68eb844
+      SOURCE_SHA: bcb67d95ee3f99684b2f73658818ec38e5aabe43
     steps:
       - name: Check out the exact source commit
         uses: actions/checkout@v4
         with:
-          ref: 213f2734eb6c4917d49c2b6709ecc931d68eb844
+          ref: bcb67d95ee3f99684b2f73658818ec38e5aabe43
 
       - name: Verify checked-out source revision
         shell: bash
@@ -57,7 +57,7 @@ jobs:
         shell: bash
         run: |
           npm run test:verify-artifacts
-          original='2fc660995c5d377a67fe59164284b4adf7f549189356dea049663dd31c6970fe'
+          original='e40b9cb403ae85e1085c56d9a79eccc04e31536ec2249e8a625d4444c50a851f'
           rebuilt="$(sha256sum release/VesperaClient-1.2.5-win64-setup.exe | cut -d ' ' -f 1)"
           echo "Original installer SHA-256: $original"
           echo "GitHub Actions build SHA-256: $rebuilt"
