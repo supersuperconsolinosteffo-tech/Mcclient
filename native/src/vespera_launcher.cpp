@@ -5,6 +5,8 @@
 #include "launch_diagnostics.hpp"
 #include "maven_dependency_resolution.hpp"
 #include "mod_dependency_resolution.hpp"
+#include "modrinth_metadata.hpp"
+#include "json_state_transaction.hpp"
 #include "webview/webview.h"
 #include "nlohmann/json.hpp"
 
@@ -333,6 +335,7 @@ bool validate_fabric_profile(const json& profile) {
         if (!parse_maven_coordinate(library["name"].get<std::string>(), coordinate) ||
             library["url"].get<std::string>().rfind("https://", 0) != 0) return false;
         if (library.contains("sha1") && !library["sha1"].is_null() && !library["sha1"].is_string()) return false;
+        if (library.contains("size") && !library["size"].is_number_integer()) return false;
         const std::string sha1 = library.contains("sha1") && library["sha1"].is_string() ? library["sha1"].get<std::string>() : "";
         if (!sha1.empty() && (sha1.size() != 40 || !std::all_of(sha1.begin(), sha1.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }))) return false;
     }
@@ -356,10 +359,20 @@ std::string install_loader_key(const std::string& loader) {
 bool evaluate_mojang_windows_rules(const json& lib) {
     if (!lib.contains("rules") || !lib["rules"].is_array() || lib["rules"].empty()) return true;
     bool allowed = false;
-    for (const auto& rule : lib["rules"]) {
+    for (size_t ruleIndex = 0; ruleIndex < lib["rules"].size(); ++ruleIndex) {
+        const auto& rule = lib["rules"][ruleIndex];
+        const std::string rulePath = "$.libraries[].rules[" + std::to_string(ruleIndex) + "]";
+        if (!rule.is_object()) throw std::runtime_error("Invalid Mojang metadata at " + rulePath + ": expected object, got " +
+            std::string(vespera::modrinth::json_type_name(rule)) + ".");
+        if (rule.contains("action") && !rule["action"].is_string()) throw std::runtime_error(
+            "Invalid Mojang metadata at " + rulePath + ".action: expected string, got " +
+            std::string(vespera::modrinth::json_type_name(rule["action"])) + ".");
+        if (rule.contains("os") && !rule["os"].is_object()) throw std::runtime_error(
+            "Invalid Mojang metadata at " + rulePath + ".os: expected object, got " +
+            std::string(vespera::modrinth::json_type_name(rule["os"])) + ".");
         if (rule.contains("features")) continue;
         bool matches = true;
-        if (rule.contains("os") && rule["os"].is_object()) {
+        if (rule.contains("os")) {
             std::string osName = rule["os"].value("name", "");
             if (!osName.empty() && osName != "windows") matches = false;
             std::string arch = rule["os"].value("arch", "");
@@ -750,9 +763,11 @@ public:
 
     void markBackgroundTaskFailure(const std::string& message) {
         json progress;
+        std::string failedStage;
         {
             std::lock_guard<std::mutex> progressLock(progressMtx);
             if (!activeDownloadState.is_object()) activeDownloadState = json::object();
+            failedStage = activeDownloadState.value("stage", "unknown installation stage");
             activeDownloadState["active"] = false;
             activeDownloadState["cancellable"] = false;
             if (cancelDownloadFlag.load()) {
@@ -766,6 +781,7 @@ public:
             }
             progress = activeDownloadState;
         }
+        appendLog("[TaskFailure] stage=" + failedStage + " error=" + redact_tokens(message));
         std::lock_guard<std::mutex> snapshotLock(installSnapshotMtx);
         if (installSnapshotCache.is_object()) installSnapshotCache["activeDownload"] = std::move(progress);
     }
@@ -911,37 +927,152 @@ public:
             why = "Invalid JSON: Mojang manifest has no versions array."; return false;
         }
         std::set<std::string> ids;
+        size_t index = 0;
         for (const auto& entry : raw["versions"]) {
-            if (!entry.is_object()) { why = "Invalid JSON: non-object version entry."; return false; }
-            const std::string id = entry.value("id", "");
-            const std::string url = entry.value("url", "");
-            const std::string sha1 = entry.value("sha1", "");
-            if (id.empty() || !ids.insert(id).second || url.rfind("https://", 0) != 0 || !isSha1Hex(sha1) || entry.value("releaseTime", "").empty()) {
-                why = "Invalid JSON: manifest entry must contain a unique version ID, HTTPS metadata URL, release time, and 40-character SHA-1."; return false;
+            const std::string path = "$.versions[" + std::to_string(index++) + "]";
+            if (!entry.is_object()) { why = "Invalid Mojang manifest at " + path + ": expected object, got " +
+                std::string(vespera::modrinth::json_type_name(entry)) + "."; return false; }
+            for (const char* field : {"id", "url", "sha1", "releaseTime"}) {
+                if (!entry.contains(field)) { why = "Invalid Mojang manifest at " + path + "." + field + ": missing property."; return false; }
+                if (!entry[field].is_string()) { why = "Invalid Mojang manifest at " + path + "." + field + ": expected string, got " +
+                    std::string(vespera::modrinth::json_type_name(entry[field])) + "."; return false; }
+            }
+            const std::string id = entry["id"].get<std::string>();
+            const std::string url = entry["url"].get<std::string>();
+            const std::string sha1 = entry["sha1"].get<std::string>();
+            if (id.empty() || !ids.insert(id).second || url.rfind("https://", 0) != 0 || !isSha1Hex(sha1) || entry["releaseTime"].get<std::string>().empty()) {
+                why = "Invalid Mojang manifest at " + path + ": version ID, HTTPS URL, release time, or SHA-1 failed validation."; return false;
             }
         }
         return true;
     }
 
     bool validateVersionMetadata(const json& meta, const std::string& expectedId, std::string& why) const {
-        if (!meta.is_object() || meta.value("id", "") != expectedId || !meta.contains("mainClass") ||
-            !meta["mainClass"].is_string() || meta["mainClass"].get<std::string>().empty() ||
-            !meta.contains("downloads") || !meta["downloads"].is_object() || !meta["downloads"].contains("client") ||
-            !meta["downloads"]["client"].is_object() || !meta.contains("libraries") || !meta["libraries"].is_array() ||
-            !meta.contains("assetIndex") || !meta["assetIndex"].is_object()) {
-            why = "Invalid version metadata for " + expectedId + ": exact version ID, mainClass, or client download record is missing."; return false;
+        if (!meta.is_object()) {
+            why = "Invalid Mojang version metadata from the official version URL: expected object at $, got " +
+                std::string(vespera::modrinth::json_type_name(meta)) + "."; return false;
+        }
+        if (!meta.contains("id") || !meta["id"].is_string()) {
+            why = "Invalid Mojang version metadata at $.id: expected string, got " +
+                (meta.contains("id") ? std::string(vespera::modrinth::json_type_name(meta["id"])) : "missing") + "."; return false;
+        }
+        if (meta["id"].get<std::string>() != expectedId) {
+            why = "Invalid Mojang version metadata at $.id: expected " + expectedId + "."; return false;
+        }
+        if (!meta.contains("mainClass") || !meta["mainClass"].is_string() || meta["mainClass"].get<std::string>().empty()) {
+            why = "Invalid Mojang version metadata at $.mainClass: expected non-empty string."; return false;
+        }
+        if (!meta.contains("downloads") || !meta["downloads"].is_object() || !meta["downloads"].contains("client") ||
+            !meta["downloads"]["client"].is_object()) {
+            why = "Invalid Mojang version metadata at $.downloads.client: expected object."; return false;
+        }
+        if (!meta.contains("libraries") || !meta["libraries"].is_array()) {
+            why = "Invalid Mojang version metadata at $.libraries: expected array."; return false;
+        }
+        if (!meta.contains("assetIndex") || !meta["assetIndex"].is_object()) {
+            why = "Invalid Mojang version metadata at $.assetIndex: expected object."; return false;
         }
         const auto& client = meta["downloads"]["client"];
-        if (client.value("url", "").rfind("https://", 0) != 0 || !isSha1Hex(client.value("sha1", ""))) {
-            why = "Invalid version metadata for " + expectedId + ": client JAR URL or SHA-1 is invalid."; return false;
+        if (!client.contains("url") || !client["url"].is_string() || !client.contains("sha1") || !client["sha1"].is_string()) {
+            why = "Invalid Mojang version metadata at $.downloads.client.url/sha1: expected strings."; return false;
         }
-        if (meta.contains("libraries") && !meta["libraries"].is_array()) {
-            why = "Invalid version metadata for " + expectedId + ": libraries is not an array."; return false;
+        if (client.contains("size") && !client["size"].is_number_integer()) {
+            why = "Invalid Mojang version metadata at $.downloads.client.size: expected integer."; return false;
         }
-        if (meta.contains("assetIndex")) {
+        if (client["url"].get<std::string>().rfind("https://", 0) != 0 || !isSha1Hex(client["sha1"].get<std::string>())) {
+            why = "Invalid Mojang version metadata at $.downloads.client.url/sha1: HTTPS URL or SHA-1 is invalid."; return false;
+        }
+        for (size_t i = 0; i < meta["libraries"].size(); ++i) {
+            const auto& library = meta["libraries"][i];
+            if (!library.is_object()) {
+                why = "Invalid Mojang metadata field $.libraries[" + std::to_string(i) + "]: expected object, got " +
+                    std::string(vespera::modrinth::json_type_name(library)) + "."; return false;
+            }
+            if (library.contains("downloads") && !library["downloads"].is_null() && !library["downloads"].is_object()) {
+                why = "Invalid Mojang metadata field $.libraries[" + std::to_string(i) + "].downloads: expected object or null."; return false;
+            }
+            const std::string libraryPath = "$.libraries[" + std::to_string(i) + "]";
+            if (!library.contains("name") || !library["name"].is_string() || library["name"].get<std::string>().empty()) {
+                why = "Invalid Mojang metadata field " + libraryPath + ".name: expected non-empty string."; return false;
+            }
+            if (library.contains("url") && !library["url"].is_string()) {
+                why = "Invalid Mojang metadata field " + libraryPath + ".url: expected string."; return false;
+            }
+            if (library.contains("rules") && !library["rules"].is_array()) {
+                why = "Invalid Mojang metadata field " + libraryPath + ".rules: expected array."; return false;
+            }
+            if (library.contains("rules")) {
+                for (size_t ruleIndex = 0; ruleIndex < library["rules"].size(); ++ruleIndex) {
+                    const auto& rule = library["rules"][ruleIndex];
+                    const std::string rulePath = libraryPath + ".rules[" + std::to_string(ruleIndex) + "]";
+                    if (!rule.is_object()) { why = "Invalid Mojang metadata field " + rulePath + ": expected object."; return false; }
+                    if (rule.contains("action") && !rule["action"].is_string()) { why = "Invalid Mojang metadata field " + rulePath + ".action: expected string."; return false; }
+                    if (rule.contains("os") && !rule["os"].is_object()) { why = "Invalid Mojang metadata field " + rulePath + ".os: expected object."; return false; }
+                    if (rule.contains("os") && rule["os"].is_object()) {
+                        for (const char* field : {"name", "arch"}) if (rule["os"].contains(field) && !rule["os"][field].is_string()) {
+                            why = "Invalid Mojang metadata field " + rulePath + ".os." + field + ": expected string."; return false;
+                        }
+                    }
+                }
+            }
+            if (library.contains("natives") && !library["natives"].is_null() && !library["natives"].is_object()) {
+                why = "Invalid Mojang metadata field " + libraryPath + ".natives: expected object or null."; return false;
+            }
+            if (library.contains("natives") && library["natives"].is_object() && library["natives"].contains("windows") &&
+                !library["natives"]["windows"].is_string()) {
+                why = "Invalid Mojang metadata field " + libraryPath + ".natives.windows: expected string."; return false;
+            }
+            if (library.contains("downloads") && library["downloads"].is_object() && library["downloads"].contains("artifact") &&
+                !library["downloads"]["artifact"].is_null() && !library["downloads"]["artifact"].is_object()) {
+                why = "Invalid Mojang metadata field " + libraryPath + ".downloads.artifact: expected object or null."; return false;
+            }
+            if (library.contains("downloads") && library["downloads"].is_object()) {
+                const auto validateArtifact = [&](const json& artifact, const std::string& artifactPath) {
+                    if (artifact.is_null()) return true;
+                    if (!artifact.is_object()) { why = "Invalid Mojang metadata field " + artifactPath + ": expected object or null."; return false; }
+                    for (const char* field : {"path", "url", "sha1"}) {
+                        if (artifact.contains(field) && !artifact[field].is_string() && !(std::string(field) == "sha1" && artifact[field].is_null())) {
+                            why = "Invalid Mojang metadata field " + artifactPath + "." + field + ": expected string" +
+                                (std::string(field) == "sha1" ? " or null." : "."); return false;
+                        }
+                    }
+                    if (artifact.contains("size") && !artifact["size"].is_number_integer()) {
+                        why = "Invalid Mojang metadata field " + artifactPath + ".size: expected integer."; return false;
+                    }
+                    return true;
+                };
+                const auto& downloads = library["downloads"];
+                if (downloads.contains("artifact") && !validateArtifact(downloads["artifact"], libraryPath + ".downloads.artifact")) return false;
+                if (downloads.contains("classifiers")) {
+                    if (!downloads["classifiers"].is_object()) { why = "Invalid Mojang metadata field " + libraryPath + ".downloads.classifiers: expected object."; return false; }
+                    for (auto it = downloads["classifiers"].begin(); it != downloads["classifiers"].end(); ++it) {
+                        if (!validateArtifact(it.value(), libraryPath + ".downloads.classifiers." + it.key())) return false;
+                    }
+                }
+            }
+        }
+        if (meta.contains("javaVersion") && !meta["javaVersion"].is_null() && !meta["javaVersion"].is_object()) {
+            why = "Invalid Mojang metadata field $.javaVersion: expected object or null."; return false;
+        }
+        if (meta.contains("javaVersion") && meta["javaVersion"].is_object() && meta["javaVersion"].contains("majorVersion") &&
+            !meta["javaVersion"]["majorVersion"].is_number_integer()) {
+            why = "Invalid Mojang metadata field $.javaVersion.majorVersion: expected integer."; return false;
+        }
+        {
             const auto& idx = meta["assetIndex"];
-            if (!idx.is_object() || idx.value("id", "").empty() || idx.value("url", "").rfind("https://", 0) != 0 || !isSha1Hex(idx.value("sha1", ""))) {
-                why = "Invalid version metadata for " + expectedId + ": asset index URL or SHA-1 is invalid."; return false;
+            for (const char* field : {"id", "url", "sha1"}) {
+                if (!idx.contains(field) || !idx[field].is_string()) {
+                    why = std::string("Invalid Mojang version metadata at $.assetIndex.") + field +
+                        ": expected string, got " + (idx.contains(field) ? vespera::modrinth::json_type_name(idx[field]) : "missing") + ".";
+                    return false;
+                }
+            }
+            if (idx["id"].get<std::string>().empty() || idx["url"].get<std::string>().rfind("https://", 0) != 0 ||
+                !isSha1Hex(idx["sha1"].get<std::string>())) {
+                why = "Invalid Mojang version metadata at $.assetIndex.id/url/sha1: identifier, HTTPS URL, or SHA-1 is invalid."; return false;
+            }
+            if (idx.contains("size") && !idx["size"].is_number_integer()) {
+                why = "Invalid Mojang version metadata at $.assetIndex.size: expected integer."; return false;
             }
         }
         return true;
@@ -1676,24 +1807,32 @@ public:
         if (!pinnedVersionId.empty()) {
             HttpResponse response = winhttp_request("GET", "https://api.modrinth.com/v2/version/" + url_encode_comp(pinnedVersionId),
                                                     "", "application/json", "", &cancelDownloadFlag);
-            if (response.statusCode != 200) throw std::runtime_error("Could not fetch pinned Modrinth dependency version " + pinnedVersionId + ".");
+            appendLog("[Metadata] stage=dependency_version source=Modrinth version_id=" + pinnedVersionId +
+                  " status=" + std::to_string(response.statusCode));
+            if (response.statusCode != 200) throw std::runtime_error("Could not fetch pinned Modrinth dependency version " + pinnedVersionId +
+                " (HTTP " + std::to_string(response.statusCode) + ").");
             json pinned = json::parse(response.body, nullptr, false);
-            if (!pinned.is_object() || pinned.value("project_id", "") != projectId ||
+            std::string metadataError;
+            if (!vespera::modrinth::validate_version_candidate(pinned, projectId, metadataError) ||
                 !vespera::mods::modrinth_version_matches(pinned, mcVersion, versionRange)) {
-                throw std::runtime_error("Pinned Modrinth dependency " + pinnedVersionId + " does not support Minecraft " + mcVersion +
-                    ", Fabric, or required mod version range " + versionRange + ".");
+                throw std::runtime_error(std::string("Invalid or incompatible pinned Modrinth version metadata from ") +
+                    "https://api.modrinth.com/v2/version/" + url_encode_comp(pinnedVersionId) + ": " +
+                    (metadataError.empty() ? "$.game_versions/$.loaders/$.version_number do not match Minecraft, Fabric, or required range" : metadataError) + ".");
             }
             return json::array({pinned});
         }
         const std::string url = "https://api.modrinth.com/v2/project/" + url_encode_comp(projectId) +
             "/version?loaders=%5B%22fabric%22%5D&game_versions=%5B%22" + url_encode_comp(mcVersion) + "%22%5D";
         HttpResponse response = winhttp_request("GET", url, "", "application/json", "", &cancelDownloadFlag);
+        appendLog("[Metadata] stage=dependency_versions source=Modrinth project_id=" + projectId +
+                  " status=" + std::to_string(response.statusCode));
         if (response.statusCode != 200) {
             throw std::runtime_error("Could not fetch Fabric versions for Modrinth project " + projectId + " (HTTP " +
                 std::to_string(response.statusCode) + "). " + response.error);
         }
         json candidates = json::parse(response.body, nullptr, false);
-        if (!candidates.is_array()) throw std::runtime_error("Modrinth returned invalid version list for project " + projectId + ".");
+        if (!candidates.is_array()) throw std::runtime_error("Modrinth versions response for project " + projectId +
+            " has invalid JSON field path $ (expected array; got " + std::string(vespera::modrinth::json_type_name(candidates)) + ").");
         return candidates;
     }
 
@@ -1777,7 +1916,8 @@ public:
             throw std::runtime_error("Downloaded Modrinth file is not a valid Fabric mod JAR: " + destination.filename().string());
         }
         json manifest = readFabricModManifest(destination);
-        if (manifest.is_null()) throw std::runtime_error("Downloaded JAR lacks valid fabric.mod.json: " + destination.filename().string());
+        if (!manifest.is_object()) throw std::runtime_error("Downloaded JAR has malformed fabric.mod.json at $ (expected object, got " +
+            std::string(vespera::modrinth::json_type_name(manifest)) + "): " + destination.filename().string());
         const std::string actualId = manifest.value("id", "");
         const std::string actualVersion = manifest.value("version", "");
         if (!expectedModId.empty() && actualId != expectedModId) {
@@ -1882,7 +2022,8 @@ public:
             json manifest;
             try { manifest = readFabricModManifest(entry.path()); }
             catch (...) { continue; }
-            if (manifest.is_null() || manifest.value("id", "") != expectedModId) continue;
+            if (!manifest.is_object() || !manifest.contains("id") || !manifest["id"].is_string() ||
+                manifest["id"].get<std::string>() != expectedModId) continue;
             const std::string candidateVersion = manifest.value("version", "");
             if (!vespera::mods::version_satisfies(candidateVersion, requiredRange) ||
                 !vespera::mods::can_register_fabric_mod(manifest, runtimeVersionsForProfile(profile))) continue;
@@ -1963,18 +2104,34 @@ public:
 
         HttpResponse projectResponse = winhttp_request("GET", "https://api.modrinth.com/v2/project/" + url_encode_comp(projectId),
                                                        "", "application/json", "", &cancelDownloadFlag);
+        appendLog("[Metadata] stage=dependency_project source=Modrinth dependency=" +
+                  (expectedModId.empty() ? projectId : expectedModId) + " project_id=" + projectId +
+                  " status=" + std::to_string(projectResponse.statusCode));
         if (projectResponse.statusCode != 200) {
             resolvingProjects.erase(projectKey);
-            throw std::runtime_error("Could not fetch Modrinth project metadata for required dependency " + projectId + ".");
+            throw std::runtime_error("Could not fetch Modrinth project metadata for required dependency " + projectId +
+                " (HTTP " + std::to_string(projectResponse.statusCode) + ").");
         }
         json project = json::parse(projectResponse.body, nullptr, false);
-        if (!project.is_object() ||
-            (project.value("id", "") != projectId && project.value("slug", "") != projectId)) {
+        std::string projectMetadataError;
+        if (!vespera::modrinth::validate_project_metadata(project, projectId, projectMetadataError)) {
             resolvingProjects.erase(projectKey);
-            throw std::runtime_error("Modrinth returned invalid project metadata for dependency " + projectId + ".");
+            appendLog("[Metadata] stage=dependency_project source=Modrinth dependency=" +
+                      (expectedModId.empty() ? projectId : expectedModId) + " field=" + projectMetadataError);
+            throw std::runtime_error("Invalid Modrinth project metadata for dependency " + projectId +
+                " from https://api.modrinth.com/v2/project/" + url_encode_comp(projectId) + ": " + projectMetadataError + ".");
         }
-        const std::string apiProjectId = project.value("id", "");
+        const std::string apiProjectId = project["id"].get<std::string>();
         json candidates = modrinthVersionCandidates(apiProjectId, mcVersion, requiredRange, pinnedVersionId);
+        for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
+            std::string candidateMetadataError;
+            if (!vespera::modrinth::validate_version_candidate(candidates[candidateIndex], apiProjectId, candidateMetadataError)) {
+                appendLog("[Metadata] stage=dependency_candidate source=Modrinth dependency=" +
+                    (expectedModId.empty() ? projectId : expectedModId) + " project_id=" + apiProjectId +
+                    " response_status=200 field=$[" + std::to_string(candidateIndex) + "]." +
+                    (candidateMetadataError.size() > 1 ? candidateMetadataError.substr(2) : candidateMetadataError));
+            }
+        }
         json version = nullptr;
         json selectedFileStorage = nullptr;
         const json* selectedFile = nullptr;
@@ -1983,8 +2140,9 @@ public:
         std::string rejectedRuntimeReason;
         const size_t selectedIndex = vespera::mods::select_compatible_modrinth_candidate(
             candidates, mcVersion, requiredRange, [&](const json& candidateVersion) {
-                if (candidateVersion.contains("project_id") && candidateVersion.value("project_id", "") != apiProjectId) {
-                    rejectedRuntimeReason = "version metadata belongs to a different Modrinth project";
+                std::string candidateMetadataError;
+                if (!vespera::modrinth::validate_version_candidate(candidateVersion, apiProjectId, candidateMetadataError)) {
+                    rejectedRuntimeReason = candidateMetadataError;
                     return false;
                 }
                 if (!candidateVersion.contains("files") || !candidateVersion["files"].is_array() ||
@@ -2061,11 +2219,18 @@ public:
             const std::string modName = expectedModId.empty() ? projectId : expectedModId;
             std::string error = "No Fabric release of " + modName + " satisfies Minecraft " + mcVersion +
                 ", Fabric Loader " + loaderVersion + ", and required mod version range " + requiredRange + ".";
-            if (!rejectedRuntimeReason.empty()) error += " Candidate rejected: " + rejectedRuntimeReason + ".";
+            if (!rejectedRuntimeReason.empty()) {
+                error += " Candidate rejected: " + rejectedRuntimeReason + ".";
+                appendLog("[Metadata] stage=dependency_candidate source=Modrinth dependency=" + modName +
+                    " project_id=" + apiProjectId + " response_status=200 field=" + rejectedRuntimeReason);
+            }
             error += " The incompatible candidate was not registered or copied into the instance.";
             throw std::runtime_error(error);
         }
 
+        appendLog("[Metadata] stage=dependency_candidate source=Modrinth dependency=" +
+                  (expectedModId.empty() ? projectId : expectedModId) + " project_id=" + apiProjectId +
+                  " status=200 candidate_version_id=" + version.value("id", ""));
         const std::string resolvedModId = manifest.value("id", "");
         if (resolvingModIds.count(resolvedModId)) {
             resolvingProjects.erase(projectKey);
@@ -2099,12 +2264,24 @@ public:
                                              profile, installed, projectToMod, resolvingProjects, resolvingModIds);
         }
 
-        if (version.contains("dependencies") && version["dependencies"].is_array()) {
-            for (const auto& dependency : version["dependencies"]) {
-                if (!dependency.is_object()) continue;
-                const std::string type = dependency.value("dependency_type", "required");
-                const std::string depProjectId = dependency.value("project_id", "");
-                const std::string depVersionId = dependency.value("version_id", "");
+        if (version.contains("dependencies")) {
+            for (size_t dependencyIndex = 0; dependencyIndex < version["dependencies"].size(); ++dependencyIndex) {
+                vespera::modrinth::DependencyFields fields;
+                std::string dependencyMetadataError;
+                if (!vespera::modrinth::parse_dependency_fields(version["dependencies"][dependencyIndex], dependencyIndex,
+                                                                 fields, dependencyMetadataError)) {
+                    appendLog("[Metadata] stage=dependency_resolution source=Modrinth dependency=" + resolvedModId +
+                              " project_id=" + apiProjectId + " field=" + dependencyMetadataError);
+                    throw std::runtime_error("Invalid Modrinth dependency metadata for " + resolvedModId +
+                        " from version " + version.value("id", "") + ": " + dependencyMetadataError + ".");
+                }
+                const std::string& type = fields.type;
+                const std::string& depProjectId = fields.projectId;
+                const std::string& depVersionId = fields.versionId;
+                appendLog("[Metadata] stage=dependency_resolution source=Modrinth dependency=" + resolvedModId +
+                    " project_id=" + apiProjectId + " response_status=200 field=$.dependencies[" +
+                    std::to_string(dependencyIndex) + "] project_id_state=" + fields.projectIdState +
+                    " version_id_state=" + fields.versionIdState + " dependency_type=" + type);
                 if (type == "incompatible") {
                     auto installedDep = projectToMod.find(depProjectId);
                     if (!depProjectId.empty() && installedDep != projectToMod.end()) {
@@ -2116,10 +2293,17 @@ public:
                     if (requiredProject.empty()) {
                         HttpResponse pinned = winhttp_request("GET", "https://api.modrinth.com/v2/version/" + url_encode_comp(depVersionId),
                                                               "", "application/json", "", &cancelDownloadFlag);
-                        if (pinned.statusCode != 200) throw std::runtime_error("Could not resolve pinned transitive Modrinth dependency " + depVersionId + ".");
+                        appendLog("[Metadata] stage=dependency_pin source=Modrinth dependency=" + resolvedModId +
+                                  " version_id=" + depVersionId + " status=" + std::to_string(pinned.statusCode));
+                        if (pinned.statusCode != 200) throw std::runtime_error("Could not resolve pinned transitive Modrinth dependency " +
+                            depVersionId + " (HTTP " + std::to_string(pinned.statusCode) + ").");
                         json pinnedJson = json::parse(pinned.body, nullptr, false);
-                        if (!pinnedJson.is_object()) throw std::runtime_error("Invalid pinned transitive Modrinth dependency metadata.");
-                        requiredProject = pinnedJson.value("project_id", "");
+                        if (!pinnedJson.is_object() || !pinnedJson.contains("project_id") || !pinnedJson["project_id"].is_string() ||
+                            pinnedJson["project_id"].get<std::string>().empty())
+                            throw std::runtime_error("Invalid Modrinth metadata at $.project_id for pinned transitive version " + depVersionId +
+                                " (expected non-empty string; got " + (pinnedJson.is_object() && pinnedJson.contains("project_id")
+                                    ? std::string(vespera::modrinth::json_type_name(pinnedJson["project_id"])) : "missing") + ").");
+                        requiredProject = pinnedJson["project_id"].get<std::string>();
                     }
                     if (requiredProject.empty()) throw std::runtime_error("Could not determine the Modrinth project for a required transitive dependency.");
                     resolveModrinthProjectDependency(requiredProject, "", "*", depVersionId, profile, installed,
@@ -2543,7 +2727,8 @@ public:
         }
         if (fs::exists(metaPath, ec)) bytesDownloaded += static_cast<size_t>(fs::file_size(metaPath, ec));
 
-        int javaMajor = meta.contains("javaVersion") ? meta["javaVersion"].value("majorVersion", 21) : infer_java_major_cpp(verId, "release", "");
+        int javaMajor = meta.contains("javaVersion") && meta["javaVersion"].is_object()
+            ? meta["javaVersion"].value("majorVersion", 21) : infer_java_major_cpp(verId, "release", "");
 
         struct ItemPlan {
             std::string kind;
@@ -2608,7 +2793,8 @@ public:
                               " upstreamSha1=" + (sha1.empty() ? "not-published" : sha1) + " destination=" + destination.string());
                 };
 
-                if (lib.contains("downloads") && lib["downloads"].is_object() && lib["downloads"].contains("artifact")) {
+                if (lib.contains("downloads") && lib["downloads"].is_object() && lib["downloads"].contains("artifact") &&
+                    lib["downloads"]["artifact"].is_object()) {
                     const auto& artifact = lib["downloads"]["artifact"];
                     const std::string rel = artifact.value("path", parsed.relativePath);
                     std::string artifactUrl = artifact.value("url", "");
@@ -2622,9 +2808,12 @@ public:
                         }
                     }
                     const bool isNative = !parsed.classifier.empty() && parsed.classifier.find("natives-windows") != std::string::npos;
-                    addMojangArtifact(name, rel, artifactUrl, artifact.value("sha1", ""),
+                    const std::string artifactSha1 = artifact.contains("sha1") && artifact["sha1"].is_string()
+                        ? artifact["sha1"].get<std::string>() : "";
+                    addMojangArtifact(name, rel, artifactUrl, artifactSha1,
                                       artifact.value("size", 0ULL), isNative);
-                } else if (lib.value("downloads", json::object()).value("artifact", json::object()).empty() &&
+                } else if ((!lib.contains("downloads") || lib["downloads"].is_null() ||
+                            (lib["downloads"].is_object() && (!lib["downloads"].contains("artifact") || lib["downloads"]["artifact"].is_null()))) &&
                            !lib.contains("natives") && lib.contains("url")) {
                     // Legacy official schema: Maven coordinate plus repository base, with no artifact record.
                     std::string repo = lib.value("url", "");
@@ -2646,10 +2835,18 @@ public:
                         updateDlState("failed", err, 0, err); throw std::runtime_error(err);
                     }
                     const auto& nativeArtifact = lib["downloads"]["classifiers"][key];
+                    if (!nativeArtifact.is_object()) {
+                        const std::string err = "Invalid Mojang metadata field $.libraries[].downloads.classifiers." + key +
+                            ": expected object, got " + std::string(vespera::modrinth::json_type_name(nativeArtifact)) + ".";
+                        updateDlState("failed", err, 0, err);
+                        throw std::runtime_error(err);
+                    }
                     const std::string coordinate = name + ":" + key;
                     ParsedMavenCoordinate nativeCoord;
                     const std::string rel = nativeArtifact.value("path", parse_maven_coordinate(coordinate, nativeCoord) ? nativeCoord.relativePath : "");
-                    addMojangArtifact(coordinate, rel, nativeArtifact.value("url", ""), nativeArtifact.value("sha1", ""),
+                    const std::string nativeSha1 = nativeArtifact.contains("sha1") && nativeArtifact["sha1"].is_string()
+                        ? nativeArtifact["sha1"].get<std::string>() : "";
+                    addMojangArtifact(coordinate, rel, nativeArtifact.value("url", ""), nativeSha1,
                                       nativeArtifact.value("size", 0ULL), true);
                 }
             }
@@ -2675,7 +2872,20 @@ public:
             }
             {
                 for (auto& [logicalName, obj] : idxJson["objects"].items()) {
-                    std::string h = obj.value("hash", "");
+                    if (!obj.is_object()) {
+                        std::string err = "Invalid asset index " + assetIndexId + " at $.objects." + logicalName +
+                            ": expected object, got " + std::string(vespera::modrinth::json_type_name(obj)) + ".";
+                        updateDlState("failed", err, 0, err);
+                        throw std::runtime_error(err);
+                    }
+                    if (!obj.contains("hash") || !obj["hash"].is_string() ||
+                        (obj.contains("size") && !obj["size"].is_number_integer())) {
+                        std::string err = "Invalid asset index " + assetIndexId + " at $.objects." + logicalName +
+                            ": hash must be a string and size, when present, must be an integer.";
+                        updateDlState("failed", err, 0, err);
+                        throw std::runtime_error(err);
+                    }
+                    std::string h = obj["hash"].get<std::string>();
                     if (!isSha1Hex(h)) {
                         std::string err = "Invalid asset index " + assetIndexId + ": malformed SHA-1 for asset " + logicalName;
                         updateDlState("failed", err, 0, err);
@@ -2728,7 +2938,8 @@ public:
                         const std::string coordinate = fl.value("name", "");
                         ParsedMavenCoordinate parsed;
                         const std::string repo = fl.value("url", "");
-                        const std::string sha1 = fl.value("sha1", "");
+                        const std::string sha1 = fl.contains("sha1") && fl["sha1"].is_string()
+                            ? fl["sha1"].get<std::string>() : "";
                         if (coordinate.empty() || !parse_maven_coordinate(coordinate, parsed)) {
                             std::string err = "Invalid Fabric Loader profile " + fabUrl + ": malformed Maven coordinate '" + coordinate + "'.";
                             updateDlState("failed", err, 0, err); throw std::runtime_error(err);
@@ -3152,7 +3363,7 @@ public:
         json receipt = fs::exists(receiptPath) ? json::parse(read_text_file(receiptPath), nullptr, false) : json(nullptr);
 
         int javaMajor = infer_java_major_cpp(mcVer, "release", "");
-        if (meta.is_object() && meta.contains("javaVersion")) {
+        if (meta.is_object() && meta.contains("javaVersion") && meta["javaVersion"].is_object()) {
             javaMajor = meta["javaVersion"].value("majorVersion", javaMajor);
         }
 
@@ -4118,6 +4329,7 @@ public:
         if (method == "installMod") {
             std::string modId = params.value("modId", "");
             auto& prof = activeProfileRef();
+            vespera::JsonStateTransaction installTransaction(state);
             if (prof.value("loader", "fabric") == "vanilla") {
                 throw std::runtime_error("Cannot install mods on a pure Vanilla profile. Switch modloader to Fabric first.");
             }
@@ -4182,19 +4394,42 @@ public:
                 std::string verApi = "https://api.modrinth.com/v2/project/" + modId +
                                      "/version?loaders=%5B%22fabric%22%5D&game_versions=%5B%22" + mcVer + "%22%5D";
                 HttpResponse vr = winhttp_request("GET", verApi);
-                if (vr.statusCode != 200) throw std::runtime_error("Could not resolve compatible Modrinth version for " + modId);
+                appendLog("[Metadata] stage=install_mod_versions source=Modrinth dependency=" + modId +
+                          " status=" + std::to_string(vr.statusCode));
+                if (vr.statusCode != 200) throw std::runtime_error("Could not resolve compatible Modrinth version for " + modId +
+                    " (HTTP " + std::to_string(vr.statusCode) + ").");
                 auto vArr = json::parse(vr.body, nullptr, false);
-                if (!vArr.is_array() || vArr.empty() || !vArr[0].contains("files") || vArr[0]["files"].empty()) {
-                    throw std::runtime_error("No Fabric " + mcVer + " release artifact found on Modrinth for " + modId);
+                if (!vArr.is_array() || vArr.empty()) {
+                    throw std::runtime_error("Modrinth version response for " + modId + " has invalid field path $ (expected non-empty array)");
+                }
+                if (!vArr[0].is_object() || !vArr[0].contains("project_id") || !vArr[0]["project_id"].is_string()) {
+                    const std::string actual = vArr[0].is_object() && vArr[0].contains("project_id")
+                        ? vespera::modrinth::json_type_name(vArr[0]["project_id"]) :
+                          (vArr[0].is_object() ? "missing" : vespera::modrinth::json_type_name(vArr[0]));
+                    throw std::runtime_error("Invalid Modrinth version metadata for " + modId +
+                        " at $[0].project_id (expected string, got " + actual + ").");
+                }
+                std::string versionMetadataError;
+                if (!vespera::modrinth::validate_version_candidate(vArr[0], vArr[0]["project_id"].get<std::string>(), versionMetadataError) ||
+                    vArr[0]["files"].empty()) {
+                    throw std::runtime_error("Invalid Modrinth version metadata for " + modId + " at " +
+                        (versionMetadataError.empty() ? "$[0].files is empty" : "$[0]" + versionMetadataError.substr(1)) + ".");
                 }
                 const auto& fileObj = vArr[0]["files"][0];
-                std::string fn = fileObj.value("filename", modId + ".jar");
-                std::string dlUrl = fileObj.value("url", "");
+                std::string fn = fileObj["filename"].get<std::string>();
+                std::string dlUrl = fileObj["url"].get<std::string>();
+                if (dlUrl.rfind("https://", 0) != 0) throw std::runtime_error("Invalid Modrinth metadata at $[0].files[0].url (expected HTTPS URL).");
+                if (!fileObj.contains("hashes") || !fileObj["hashes"].is_object() ||
+                    !fileObj["hashes"].contains("sha1") || !fileObj["hashes"]["sha1"].is_string() ||
+                    !isSha1Hex(fileObj["hashes"]["sha1"].get<std::string>())) {
+                    throw std::runtime_error("Incomplete Modrinth metadata at $[0].files[0].hashes.sha1 (expected 40-character SHA-1 string); "
+                        "no mod was downloaded or registered.");
+                }
+                const std::string expectedSha1 = fileObj["hashes"]["sha1"].get<std::string>();
                 fs::path destJar = modsPoolDir / fn;
                 if (!winhttp_download_file(dlUrl, destJar)) throw std::runtime_error("Failed to download " + fn + " from Modrinth CDN.");
                 std::string actualSha = bcrypt_hash_file(destJar, BCRYPT_SHA256_ALGORITHM);
-                std::string expectedSha1 = fileObj.contains("hashes") ? fileObj["hashes"].value("sha1", "") : "";
-                if (!expectedSha1.empty()) {
+                {
                     std::string gotSha1 = bcrypt_hash_file(destJar, BCRYPT_SHA1_ALGORITHM);
                     if (_stricmp(gotSha1.c_str(), expectedSha1.c_str()) != 0) {
                         std::error_code ec;
@@ -4226,6 +4461,7 @@ public:
 
             ensureProfileModDependencies(prof, resolveInstanceDir(prof));
             saveState();
+            installTransaction.commit();
             refreshTelemetry();
             return {{"result", {{"ok", true}}}, {"snapshot", state}};
         }

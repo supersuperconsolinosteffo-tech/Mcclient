@@ -1,4 +1,6 @@
 #include "mod_dependency_resolution.hpp"
+#include "modrinth_metadata.hpp"
+#include "json_state_transaction.hpp"
 #include <iostream>
 #include <map>
 #include <string>
@@ -120,6 +122,105 @@ int main() {
     if (vespera::mods::can_register_fabric_mod(tooNewKotlin, loader016)) installedRecords.push_back("fabric-language-kotlin");
     require(installedRecords.empty(), "incompatible dependency was marked successfully installed");
 
-    std::cout << "12 native Fabric dependency regression groups passed\n";
+    // 13. Exact Modrinth file-response failure: installMod() used
+    // fileObj["hashes"].value(...) when the API field was explicitly null. This
+    // reproduces the reported nlohmann type_error.306; validation now rejects it by path.
+    json actualProblemResponse = {{"files", json::array({{{"filename", "mod.jar"},
+        {"url", "https://cdn.example/mod.jar"}, {"hashes", nullptr}}})}};
+    bool reproducedTypeError306 = false;
+    try {
+        (void)actualProblemResponse["files"][0]["hashes"].value("sha1", "");
+    } catch (const json::exception& ex) {
+        reproducedTypeError306 = ex.id == 306;
+    }
+    require(reproducedTypeError306, "fixture did not reproduce the reported nlohmann type_error.306");
+    json malformedHashesVersion = {{"id", "v-id"}, {"project_id", "p-id"}, {"version_number", "1.2.3"},
+        {"game_versions", json::array({"1.21.4"})}, {"loaders", json::array({"fabric"})},
+        {"files", actualProblemResponse["files"]}};
+    std::string metadataError;
+    require(!vespera::modrinth::validate_version_candidate(malformedHashesVersion, "p-id", metadataError) &&
+            metadataError == "$.files[0].hashes has unexpected type null; expected object",
+            "null hashes metadata was not rejected with the exact field path");
+
+    // Modrinth dependency identifiers are separately nullable alternate fields.
+    json nullableIdDependency = {{"dependency_type", "required"}, {"project_id", "fabric-api"}, {"version_id", nullptr}};
+    vespera::modrinth::DependencyFields parsedDependency;
+    require(vespera::modrinth::parse_dependency_fields(nullableIdDependency, 0, parsedDependency, metadataError),
+            "nullable Modrinth version_id was not interpreted as an absent optional identifier");
+    require(parsedDependency.projectId == "fabric-api" && parsedDependency.versionId.empty(),
+            "Modrinth dependency ID normalization mismatch");
+
+    // 14. The other alternate-ID form is also valid: project_id null with a pinned version_id.
+    json nullableProjectDependency = {{"dependency_type", "required"}, {"project_id", nullptr}, {"version_id", "pinned-version"}};
+    require(vespera::modrinth::parse_dependency_fields(nullableProjectDependency, 1, parsedDependency, metadataError),
+            "nullable Modrinth project_id was not interpreted as absent");
+    require(parsedDependency.projectId.empty() && parsedDependency.versionId == "pinned-version",
+            "pinned Modrinth dependency ID normalization mismatch");
+
+    // 15. Missing, explicit-null, and wrong-type required identifiers fail with field paths.
+    json missingIds = {{"dependency_type", "required"}};
+    require(!vespera::modrinth::parse_dependency_fields(missingIds, 2, parsedDependency, metadataError) &&
+            metadataError.find("$.dependencies[2]") != std::string::npos,
+            "missing Modrinth dependency identifiers were not diagnosed");
+    json nullIds = {{"dependency_type", "required"}, {"project_id", nullptr}, {"version_id", nullptr}};
+    require(!vespera::modrinth::parse_dependency_fields(nullIds, 3, parsedDependency, metadataError) &&
+            metadataError.find("null") != std::string::npos,
+            "both-null Modrinth dependency identifiers were accepted");
+    json wrongType = {{"dependency_type", "required"}, {"project_id", 42}, {"version_id", nullptr}};
+    require(!vespera::modrinth::parse_dependency_fields(wrongType, 4, parsedDependency, metadataError) &&
+            metadataError.find("unexpected type number") != std::string::npos,
+            "wrong-type Modrinth dependency identifier was not diagnosed");
+
+    // 16. Candidate response validation handles missing/null/type errors before any value() access.
+    json validVersion = {{"id", "v-id"}, {"project_id", "p-id"}, {"version_number", "1.2.3"},
+        {"game_versions", json::array({"1.21.4"})}, {"loaders", json::array({"fabric"})},
+        {"files", json::array({{{"filename", "mod.jar"}, {"url", "https://cdn.example/mod.jar"},
+                                {"hashes", {{"sha1", std::string(40, 'a')}}}, {"primary", true}}})},
+        {"dependencies", json::array({nullableIdDependency})}};
+    require(vespera::modrinth::validate_version_candidate(validVersion, "p-id", metadataError),
+            "valid Modrinth version metadata was rejected");
+    json missingProperty = validVersion;
+    missingProperty.erase("version_number");
+    require(!vespera::modrinth::validate_version_candidate(missingProperty, "p-id", metadataError) &&
+            metadataError.find("$.version_number") != std::string::npos,
+            "missing version_number did not report its field path");
+    json nullProperty = validVersion;
+    nullProperty["project_id"] = nullptr;
+    require(!vespera::modrinth::validate_version_candidate(nullProperty, "p-id", metadataError) &&
+            metadataError.find("$.project_id is null") != std::string::npos,
+            "explicit null project_id did not report its field path");
+    json wrongPropertyType = validVersion;
+    wrongPropertyType["project_id"] = json::array();
+    require(!vespera::modrinth::validate_version_candidate(wrongPropertyType, "p-id", metadataError) &&
+            metadataError.find("unexpected type array") != std::string::npos,
+            "unexpected project_id type was not diagnosed");
+    json badDependencyMetadata = validVersion;
+    badDependencyMetadata["dependencies"][0]["version_id"] = nullptr;
+    badDependencyMetadata["dependencies"][0]["project_id"] = nullptr;
+    require(!vespera::modrinth::validate_version_candidate(badDependencyMetadata, "p-id", metadataError) &&
+            metadataError.find("$.dependencies[0]") != std::string::npos,
+            "malformed dependency metadata was not rejected with its path");
+
+    // 17. Failed dependency resolution rolls back profile/installed-state registration;
+    // a committed operation keeps its complete state change.
+    json transactionalState = {{"installedMods", json::array()}, {"profile", {{"enabledModIds", json::array()}}}};
+    {
+        vespera::JsonStateTransaction transaction(transactionalState);
+        transactionalState["installedMods"].push_back({{"id", "child-dependency"}});
+        transactionalState["profile"]["enabledModIds"].push_back("child-dependency");
+    }
+    require(transactionalState["installedMods"].empty() && transactionalState["profile"]["enabledModIds"].empty(),
+            "failed dependency task left partial installed/profile state");
+    {
+        vespera::JsonStateTransaction transaction(transactionalState);
+        transactionalState["installedMods"].push_back({{"id", "complete-dependency"}});
+        transactionalState["profile"]["enabledModIds"].push_back("complete-dependency");
+        transaction.commit();
+    }
+    require(transactionalState["installedMods"].size() == 1 &&
+            transactionalState["profile"]["enabledModIds"][0] == "complete-dependency",
+            "successful dependency commit was rolled back");
+
+    std::cout << "17 native Fabric dependency regression groups passed\n";
     return 0;
 }

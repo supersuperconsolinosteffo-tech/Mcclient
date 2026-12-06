@@ -221,7 +221,8 @@ inline bool modrinth_version_matches(
     const std::string& versionRange
 ) {
     if (!version.is_object() || !version.contains("game_versions") || !version["game_versions"].is_array() ||
-        !version.contains("loaders") || !version["loaders"].is_array()) return false;
+        !version.contains("loaders") || !version["loaders"].is_array() ||
+        !version.contains("version_number") || !version["version_number"].is_string()) return false;
     bool supportsMinecraft = false;
     bool supportsFabric = false;
     for (const auto& item : version["game_versions"]) {
@@ -231,7 +232,7 @@ inline bool modrinth_version_matches(
         if (item.is_string() && item.get<std::string>() == "fabric") supportsFabric = true;
     }
     return supportsMinecraft && supportsFabric &&
-        version_satisfies(version.value("version_number", ""), versionRange);
+        version_satisfies(version["version_number"].get<std::string>(), versionRange);
 }
 
 // Iterate stable releases before prereleases, preserving Modrinth's newest-first order
@@ -249,7 +250,8 @@ inline size_t select_compatible_modrinth_candidate(
         for (size_t i = 0; i < candidates.size(); ++i) {
             const auto& candidate = candidates[i];
             if (!modrinth_version_matches(candidate, minecraftVersion, versionRange)) continue;
-            const bool stable = candidate.value("version_type", "release") == "release";
+            if (candidate.contains("version_type") && !candidate["version_type"].is_string()) continue;
+            const bool stable = !candidate.contains("version_type") || candidate["version_type"].get<std::string>() == "release";
             if (stable != (stablePass == 1)) continue;
             if (validateManifest(candidate)) return i;
         }
