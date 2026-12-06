@@ -22,6 +22,6 @@ suite('native Fabric dependency resolution regressions', () => {
   it('handles required/optional/incompatible/already-installed/transitive dependencies, ranges and Minecraft 1.21.4 selections', () => {
     const result = spawnSync(executable, [], { encoding: 'utf8' });
     expect(result.status, result.stderr || result.stdout).toBe(0);
-    expect(result.stdout).toContain('8 native Fabric dependency regression groups passed');
+    expect(result.stdout).toContain('12 native Fabric dependency regression groups passed');
   });
 });

@@ -70,7 +70,56 @@ int main() {
     require(version_satisfies("1.13.0", "<1.11.0 || >=1.13.0"), "OR range failed");
     require(version_satisfies("0.114.0+1.21.4", "0.114.0"), "exact version with build metadata failed");
     require(version_satisfies("anything", "*"), "wildcard range failed");
+    require(version_satisfies("0.16.10", "<=0.16.10"), "maximum inclusive range failed");
+    require(version_satisfies("0.16.10", "=0.16.10"), "explicit exact range failed");
+    require(!version_satisfies("0.16.10", ">=0.19.5"), "loader minimum comparison incorrectly accepted 0.16.10");
 
-    std::cout << "8 native Fabric dependency regression groups passed\n";
+    // 9. Exact reported regression: the newest 1.21.4 Fabric Language Kotlin
+    // candidate requires Loader >=0.19.5 and must not pass Loader 0.16.10.
+    const std::map<std::string, std::string> loader016 = {
+        {"minecraft", "1.21.4"}, {"fabricloader", "0.16.10"}, {"java", "21"}
+    };
+    json tooNewKotlin = {{"id", "fabric-language-kotlin"}, {"version", "1.13.10+kotlin.2.2.20"},
+                         {"depends", {{"minecraft", "1.21.4"}, {"fabricloader", ">=0.19.5"}}}};
+    require(!vespera::mods::fabric_runtime_compatible(tooNewKotlin, loader016),
+            "Fabric Language Kotlin requiring Loader >=0.19.5 passed Loader 0.16.10");
+
+    // 10. Candidate ordering falls back to the newest genuinely compatible stable JAR.
+    json candidates = json::array({
+        {{"id", "kotlin-new"}, {"version_number", "1.13.10+kotlin.2.2.20"}, {"version_type", "release"},
+         {"game_versions", json::array({"1.21.4"})}, {"loaders", json::array({"fabric"})}},
+        {{"id", "kotlin-compatible"}, {"version_number", "1.11.0+kotlin.2.0.0"}, {"version_type", "release"},
+         {"game_versions", json::array({"1.21.4"})}, {"loaders", json::array({"fabric"})}},
+        {{"id", "wrong-mc"}, {"version_number", "9.0.0"}, {"version_type", "release"},
+         {"game_versions", json::array({"1.21.1"})}, {"loaders", json::array({"fabric"})}}
+    });
+    const size_t chosen = vespera::mods::select_compatible_modrinth_candidate(
+        candidates, "1.21.4", ">=1.11.0", [&](const json& candidate) {
+            if (candidate.value("id", "") == "kotlin-new") return vespera::mods::fabric_runtime_compatible(tooNewKotlin, loader016);
+            json older = {{"id", "fabric-language-kotlin"}, {"version", "1.11.0+kotlin.2.0.0"},
+                          {"depends", {{"minecraft", "1.21.4"}, {"fabricloader", ">=0.16.0 <0.19.0"}}}};
+            return vespera::mods::fabric_runtime_compatible(older, loader016);
+        });
+    require(chosen == 1, "compatible Kotlin release was not selected after rejecting the newer incompatible release");
+
+    // 11. If every exact-Minecraft candidate has an incompatible manifest, selection safely fails.
+    const size_t none = vespera::mods::select_compatible_modrinth_candidate(
+        json::array({candidates[0]}), "1.21.4", ">=1.11.0", [&](const json&) {
+            return vespera::mods::fabric_runtime_compatible(tooNewKotlin, loader016);
+        });
+    require(none == std::numeric_limits<size_t>::max(), "no-compatible-release case did not fail closed");
+
+    // 12. The same runtime gate applies recursively, and incompatible artifacts are never registered.
+    json transitiveBad = {{"id", "some-required-library"}, {"version", "2.0.0"},
+                          {"depends", {{"fabricloader", ">=0.19.5"}}}};
+    json parent = {{"id", "fabric-api"}, {"version", "0.114.0+1.21.4"},
+                   {"depends", {{"minecraft", "1.21.4"}, {"some-required-library", ">=1.0.0"}}}};
+    require(vespera::mods::fabric_runtime_compatible(parent, loader016), "compatible parent rejected before transitive check");
+    require(!vespera::mods::fabric_runtime_compatible(transitiveBad, loader016), "transitive Loader incompatibility was missed");
+    std::vector<std::string> installedRecords;
+    if (vespera::mods::can_register_fabric_mod(tooNewKotlin, loader016)) installedRecords.push_back("fabric-language-kotlin");
+    require(installedRecords.empty(), "incompatible dependency was marked successfully installed");
+
+    std::cout << "12 native Fabric dependency regression groups passed\n";
     return 0;
 }

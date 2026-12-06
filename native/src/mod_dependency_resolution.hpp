@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -80,6 +81,13 @@ inline bool one_version_clause_satisfied(const std::string& actual, std::string 
     }
     while (!clause.empty() && std::isspace(static_cast<unsigned char>(clause.front()))) clause.erase(clause.begin());
     if (clause.empty()) return false;
+    const auto actualParts = numeric_version_parts(actual);
+    const auto expectedParts = numeric_version_parts(clause);
+    if (actualParts.empty() || expectedParts.empty()) {
+        // Opaque versions are only meaningful as exact values; never let a malformed
+        // version pass an ordered predicate such as >=0.19.5.
+        return op.empty() && actual == clause;
+    }
     const int cmp = compare_versions(actual, clause);
     if (op == ">=") return cmp >= 0;
     if (op == ">") return cmp > 0;
@@ -165,6 +173,88 @@ inline DependencyReport inspect_fabric_dependencies(
         }
     }
     return report;
+}
+
+// Check only constraints against runtime components (Minecraft, Fabric Loader, Java).
+// Other mod dependencies are resolved recursively and optional sections never block.
+inline std::vector<DependencyProblem> runtime_dependency_problems(
+    const json& manifest,
+    const std::map<std::string, std::string>& runtimeVersions
+) {
+    std::vector<DependencyProblem> problems;
+    for (const auto& dependency : read_dependency_section(manifest, "depends", DependencyKind::required)) {
+        const auto actual = runtimeVersions.find(dependency.id);
+        if (actual == runtimeVersions.end()) continue;
+        if (!version_satisfies(actual->second, dependency.range)) {
+            problems.push_back({dependency.id, dependency.range, actual->second});
+        }
+    }
+    for (const char* key : {"breaks", "conflicts"}) {
+        for (const auto& dependency : read_dependency_section(manifest, key, DependencyKind::incompatible)) {
+            const auto actual = runtimeVersions.find(dependency.id);
+            if (actual != runtimeVersions.end() && version_satisfies(actual->second, dependency.range)) {
+                problems.push_back({dependency.id, "must not match " + dependency.range, actual->second});
+            }
+        }
+    }
+    return problems;
+}
+
+inline bool fabric_runtime_compatible(
+    const json& manifest,
+    const std::map<std::string, std::string>& runtimeVersions
+) {
+    return runtime_dependency_problems(manifest, runtimeVersions).empty();
+}
+
+// Single installation gate shared by candidate selection, cache reuse, and state registration.
+inline bool can_register_fabric_mod(
+    const json& manifest,
+    const std::map<std::string, std::string>& runtimeVersions
+) {
+    return fabric_runtime_compatible(manifest, runtimeVersions);
+}
+
+inline bool modrinth_version_matches(
+    const json& version,
+    const std::string& minecraftVersion,
+    const std::string& versionRange
+) {
+    if (!version.is_object() || !version.contains("game_versions") || !version["game_versions"].is_array() ||
+        !version.contains("loaders") || !version["loaders"].is_array()) return false;
+    bool supportsMinecraft = false;
+    bool supportsFabric = false;
+    for (const auto& item : version["game_versions"]) {
+        if (item.is_string() && item.get<std::string>() == minecraftVersion) supportsMinecraft = true;
+    }
+    for (const auto& item : version["loaders"]) {
+        if (item.is_string() && item.get<std::string>() == "fabric") supportsFabric = true;
+    }
+    return supportsMinecraft && supportsFabric &&
+        version_satisfies(version.value("version_number", ""), versionRange);
+}
+
+// Iterate stable releases before prereleases, preserving Modrinth's newest-first order
+// inside each class. The callback validates the actual candidate JAR manifest; API game
+// version tags alone are not proof of Fabric Loader compatibility.
+template <typename CandidateManifestValidator>
+inline size_t select_compatible_modrinth_candidate(
+    const json& candidates,
+    const std::string& minecraftVersion,
+    const std::string& versionRange,
+    CandidateManifestValidator validateManifest
+) {
+    if (!candidates.is_array()) return std::numeric_limits<size_t>::max();
+    for (int stablePass = 1; stablePass >= 0; --stablePass) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& candidate = candidates[i];
+            if (!modrinth_version_matches(candidate, minecraftVersion, versionRange)) continue;
+            const bool stable = candidate.value("version_type", "release") == "release";
+            if (stable != (stablePass == 1)) continue;
+            if (validateManifest(candidate)) return i;
+        }
+    }
+    return std::numeric_limits<size_t>::max();
 }
 
 } // namespace vespera::mods
