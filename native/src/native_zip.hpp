@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,65 @@ inline uint16_t u16(const std::vector<uint8_t>& b, size_t p) {
 inline uint32_t u32(const std::vector<uint8_t>& b, size_t p) {
     return static_cast<uint32_t>(b[p]) | (static_cast<uint32_t>(b[p + 1]) << 8) |
         (static_cast<uint32_t>(b[p + 2]) << 16) | (static_cast<uint32_t>(b[p + 3]) << 24);
+}
+
+
+// Read one bounded ZIP entry without extracting or mutating the source archive.
+inline std::optional<std::vector<uint8_t>> read_zip_entry(const fs::path& archive, const std::string& requestedName,
+                                                           size_t maxUncompressedBytes = 2 * 1024 * 1024) {
+    std::ifstream input(archive, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open JAR " + archive.u8string());
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+    if (input.bad() || bytes.size() < 22 || bytes.size() > 1024ULL * 1024 * 1024)
+        throw std::runtime_error("invalid or oversized JAR " + archive.u8string());
+    const size_t minEocd = bytes.size() > 65557 ? bytes.size() - 65557 : 0;
+    size_t eocd = std::string::npos;
+    for (size_t pos = bytes.size() - 22;; --pos) {
+        if (u32(bytes, pos) == 0x06054b50 && pos + 22ULL + u16(bytes, pos + 20) == bytes.size()) { eocd = pos; break; }
+        if (pos == minEocd) break;
+    }
+    if (eocd == std::string::npos) throw std::runtime_error("JAR ZIP end record is missing: " + archive.u8string());
+    const uint16_t count = u16(bytes, eocd + 10);
+    const uint32_t centralSize = u32(bytes, eocd + 12), centralOffset = u32(bytes, eocd + 16);
+    if (count == 0xffff || centralSize == 0xffffffff || centralOffset == 0xffffffff ||
+        static_cast<uint64_t>(centralOffset) + centralSize > eocd)
+        throw std::runtime_error("unsupported or malformed JAR central directory: " + archive.u8string());
+    size_t cursor = centralOffset;
+    for (uint16_t index = 0; index < count; ++index) {
+        if (cursor + 46 > eocd || u32(bytes, cursor) != 0x02014b50) throw std::runtime_error("malformed JAR directory: " + archive.u8string());
+        const uint16_t flags = u16(bytes, cursor + 8), method = u16(bytes, cursor + 10);
+        const uint32_t crc = u32(bytes, cursor + 16), compressed = u32(bytes, cursor + 20), uncompressed = u32(bytes, cursor + 24);
+        const uint16_t nameLen = u16(bytes, cursor + 28), extraLen = u16(bytes, cursor + 30), commentLen = u16(bytes, cursor + 32);
+        const uint32_t localOffset = u32(bytes, cursor + 42);
+        const uint64_t entryEnd = static_cast<uint64_t>(cursor) + 46 + nameLen + extraLen + commentLen;
+        if (entryEnd > static_cast<uint64_t>(centralOffset) + centralSize) throw std::runtime_error("truncated JAR directory entry: " + archive.u8string());
+        const std::string name(reinterpret_cast<const char*>(bytes.data() + cursor + 46), nameLen);
+        cursor = static_cast<size_t>(entryEnd);
+        if (name != requestedName) continue;
+        if ((flags & 1) || (flags & 0x40) || (method != 0 && method != 8) || compressed == 0xffffffff ||
+            uncompressed == 0xffffffff || localOffset == 0xffffffff || uncompressed > maxUncompressedBytes ||
+            static_cast<uint64_t>(localOffset) + 30 > centralOffset || u32(bytes, localOffset) != 0x04034b50)
+            throw std::runtime_error("unsupported or unsafe JAR entry " + requestedName + " in " + archive.u8string());
+        const uint16_t localFlags = u16(bytes, localOffset + 6), localMethod = u16(bytes, localOffset + 8);
+        const uint16_t localNameLen = u16(bytes, localOffset + 26), localExtraLen = u16(bytes, localOffset + 28);
+        const uint64_t dataOffset = static_cast<uint64_t>(localOffset) + 30 + localNameLen + localExtraLen;
+        if (localFlags != flags || localMethod != method || localNameLen != nameLen || dataOffset + compressed > centralOffset ||
+            std::string(reinterpret_cast<const char*>(bytes.data() + localOffset + 30), localNameLen) != requestedName)
+            throw std::runtime_error("JAR local/central header mismatch for " + requestedName + " in " + archive.u8string());
+        std::vector<uint8_t> output(uncompressed);
+        if (method == 0) {
+            if (compressed != uncompressed) throw std::runtime_error("stored JAR entry size mismatch: " + requestedName);
+            if (uncompressed) std::copy_n(bytes.data() + dataOffset, uncompressed, output.data());
+        } else {
+            const size_t result = tinfl_decompress_mem_to_mem(output.data(), output.size(), bytes.data() + dataOffset,
+                                                               compressed, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+            if (result != uncompressed) throw std::runtime_error("invalid deflate stream for JAR entry " + requestedName);
+        }
+        if (mz_crc32(MZ_CRC32_INIT, output.data(), output.size()) != crc) throw std::runtime_error("CRC mismatch for JAR entry " + requestedName);
+        return output;
+    }
+    if (cursor != static_cast<uint64_t>(centralOffset) + centralSize) throw std::runtime_error("JAR central directory size/count mismatch: " + archive.u8string());
+    return std::nullopt;
 }
 
 inline bool valid_utf8(const std::string& s) {

@@ -148,6 +148,19 @@ suite('native Minecraft ZIP/JAR extraction', () => {
     expect(match('natives-windows', '32')).toBe(false);
   });
 
+  it('reads bounded Fabric metadata entries and rejects CRC-corrupt or missing entries', () => {
+    const manifest = '{"id":"fabric-language-kotlin","version":"1.13.0+kotlin.2.1.0"}';
+    const valid = zipFile('fabric-mod.jar', [{ name: 'fabric.mod.json', data: manifest }]);
+    const read = spawnSync(executable, ['--entry', valid, 'fabric.mod.json'], { encoding: 'utf8' });
+    expect(read.status).toBe(0);
+    expect(JSON.parse(read.stdout)).toEqual({ id: 'fabric-language-kotlin', version: '1.13.0+kotlin.2.1.0' });
+    const missing = spawnSync(executable, ['--entry', valid, 'missing.json'], { encoding: 'utf8' });
+    expect(missing.status).not.toBe(0);
+    const corrupt = zipFile('fabric-mod-corrupt.jar', [{ name: 'fabric.mod.json', data: manifest, crcOverride: 1 }]);
+    const bad = spawnSync(executable, ['--entry', corrupt, 'fabric.mod.json'], { encoding: 'utf8' });
+    expect(bad.status).not.toBe(0);
+  });
+
   it('merges multiple classifier archives safely and preserves recovered output after an interrupted archive', () => {
     const dir = output('classifiers');
     const one = zipFile('windows-x64.jar', [{ name: 'x64.dll', data: 'x64' }]);

@@ -4,6 +4,7 @@
 #include "launch_command.hpp"
 #include "launch_diagnostics.hpp"
 #include "maven_dependency_resolution.hpp"
+#include "mod_dependency_resolution.hpp"
 #include "webview/webview.h"
 #include "nlohmann/json.hpp"
 
@@ -1586,6 +1587,460 @@ public:
         return instancesDir / prof.value("id", "default");
     }
 
+    struct InstalledFabricMod {
+        fs::path path;
+        json manifest;
+    };
+
+    json readFabricModManifest(const fs::path& jarPath) const {
+        if (!is_valid_jar_archive(jarPath, "fabric.mod.json")) return json(nullptr);
+        auto bytes = vespera::native_zip::read_zip_entry(jarPath, "fabric.mod.json", 1024 * 1024);
+        if (!bytes) return json(nullptr);
+        json manifest = json::parse(bytes->begin(), bytes->end(), nullptr, false);
+        if (!manifest.is_object() || !manifest.contains("id") || !manifest["id"].is_string() ||
+            !manifest.contains("version") || !manifest["version"].is_string()) return json(nullptr);
+        return manifest;
+    }
+
+    std::map<std::string, InstalledFabricMod> scanInstanceMods(const fs::path& instanceDir) const {
+        std::map<std::string, InstalledFabricMod> found;
+        const fs::path modsDir = instanceDir / "mods";
+        std::error_code ec;
+        if (!fs::is_directory(modsDir, ec)) return found;
+        for (const auto& entry : fs::directory_iterator(modsDir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || entry.path().extension() != ".jar") continue;
+            json manifest;
+            try { manifest = readFabricModManifest(entry.path()); }
+            catch (const std::exception& ex) {
+                appendLog("[ModManager] Skipping unreadable existing mod JAR " + entry.path().filename().string() + ": " + ex.what());
+                continue;
+            }
+            if (manifest.is_null()) continue;
+            const std::string id = manifest.value("id", "");
+            auto previous = found.find(id);
+            if (previous != found.end()) {
+                throw std::runtime_error("Duplicate installed mod id '" + id + "' is present in " +
+                    previous->second.path.string() + " and " + entry.path().string() + ". Remove the duplicate JAR before launching.");
+            }
+            found.emplace(id, InstalledFabricMod{entry.path(), std::move(manifest)});
+        }
+        return found;
+    }
+
+    void setModDownloadStage(const std::string& status, const std::string& stage, uint64_t totalBytes = 0) {
+        updateBackgroundTaskStage(status, stage);
+        json progress;
+        {
+            std::lock_guard<std::mutex> lock(progressMtx);
+            activeDownloadState["bytesDownloaded"] = 0;
+            activeDownloadState["totalBytes"] = totalBytes;
+            activeDownloadState["percent"] = 0;
+            activeDownloadState["completedFiles"] = 0;
+            activeDownloadState["totalFiles"] = 1;
+            progress = activeDownloadState;
+        }
+        std::lock_guard<std::mutex> snapshotLock(installSnapshotMtx);
+        if (installSnapshotCache.is_object()) installSnapshotCache["activeDownload"] = std::move(progress);
+    }
+
+    void updateModDownloadBytes(uint64_t bytes, uint64_t totalBytes, const std::string& stage) {
+        json progress;
+        {
+            std::lock_guard<std::mutex> lock(progressMtx);
+            activeDownloadState["active"] = true;
+            activeDownloadState["status"] = "downloading";
+            activeDownloadState["stage"] = stage;
+            activeDownloadState["bytesDownloaded"] = bytes;
+            activeDownloadState["totalBytes"] = totalBytes;
+            activeDownloadState["percent"] = totalBytes == 0 ? 0 : static_cast<int>(std::min<uint64_t>(99, bytes * 100 / totalBytes));
+            progress = activeDownloadState;
+        }
+        std::lock_guard<std::mutex> snapshotLock(installSnapshotMtx);
+        if (installSnapshotCache.is_object()) installSnapshotCache["activeDownload"] = std::move(progress);
+    }
+
+    std::string modrinthProjectId(const std::string& modId) const {
+        for (const auto& item : state.value("curatedCatalog", json::array())) {
+            if (item.value("id", "") == modId || item.value("slug", "") == modId) {
+                const std::string projectId = item.value("modrinthProjectId", "");
+                if (!projectId.empty()) return projectId;
+            }
+        }
+        // Modrinth accepts either project IDs or slugs; Fabric mod ids are often their slugs.
+        return modId;
+    }
+
+    bool modrinthVersionCompatible(const json& version, const std::string& mcVersion) const {
+        if (!version.is_object() || !version.contains("game_versions") || !version["game_versions"].is_array() ||
+            !version.contains("loaders") || !version["loaders"].is_array()) return false;
+        bool supportsGame = false, supportsFabric = false;
+        for (const auto& v : version["game_versions"]) if (v.is_string() && v.get<std::string>() == mcVersion) supportsGame = true;
+        for (const auto& l : version["loaders"]) if (l.is_string() && l.get<std::string>() == "fabric") supportsFabric = true;
+        return supportsGame && supportsFabric;
+    }
+
+    json selectModrinthVersion(const std::string& projectId, const std::string& mcVersion,
+                               const std::string& versionRange, const std::string& pinnedVersionId = "") {
+        json candidates;
+        if (!pinnedVersionId.empty()) {
+            HttpResponse response = winhttp_request("GET", "https://api.modrinth.com/v2/version/" + url_encode_comp(pinnedVersionId),
+                                                    "", "application/json", "", &cancelDownloadFlag);
+            if (response.statusCode != 200) throw std::runtime_error("Could not fetch pinned Modrinth dependency version " + pinnedVersionId + ".");
+            candidates = json::parse(response.body, nullptr, false);
+            if (!candidates.is_object()) throw std::runtime_error("Modrinth returned malformed pinned dependency metadata for " + pinnedVersionId + ".");
+            if (candidates.value("project_id", "") != projectId || !modrinthVersionCompatible(candidates, mcVersion) ||
+                !vespera::mods::version_satisfies(candidates.value("version_number", ""), versionRange)) {
+                throw std::runtime_error("Pinned Modrinth dependency " + pinnedVersionId + " is incompatible with Minecraft " + mcVersion +
+                    ", Fabric, or required version range " + versionRange + ".");
+            }
+            return candidates;
+        }
+        const std::string url = "https://api.modrinth.com/v2/project/" + url_encode_comp(projectId) +
+            "/version?loaders=%5B%22fabric%22%5D&game_versions=%5B%22" + url_encode_comp(mcVersion) + "%22%5D";
+        HttpResponse response = winhttp_request("GET", url, "", "application/json", "", &cancelDownloadFlag);
+        if (response.statusCode != 200) {
+            throw std::runtime_error("Could not fetch Fabric versions for Modrinth project " + projectId + " (HTTP " +
+                std::to_string(response.statusCode) + "). " + response.error);
+        }
+        candidates = json::parse(response.body, nullptr, false);
+        if (!candidates.is_array()) throw std::runtime_error("Modrinth returned invalid version list for project " + projectId + ".");
+        json fallback = nullptr;
+        for (const auto& version : candidates) {
+            if (!modrinthVersionCompatible(version, mcVersion) ||
+                !vespera::mods::version_satisfies(version.value("version_number", ""), versionRange)) continue;
+            if (fallback.is_null()) fallback = version;
+            if (version.value("version_type", "release") == "release") return version;
+        }
+        if (!fallback.is_null()) return fallback;
+        throw std::runtime_error("No Modrinth version of project " + projectId + " supports Minecraft " + mcVersion +
+            ", Fabric, and required version range " + versionRange + ".");
+    }
+
+    std::string safeModArtifactName(const json& file, const std::string& projectId, const std::string& versionId) const {
+        std::string fileName = file.value("filename", "");
+        const auto safe = [](const std::string& value) {
+            return !value.empty() && value.size() <= 200 && value.find('/') == std::string::npos &&
+                value.find('\\') == std::string::npos && value.find(':') == std::string::npos &&
+                value != "." && value != ".." && value.size() >= 4 && value.substr(value.size() - 4) == ".jar";
+        };
+        if (!safe(fileName)) throw std::runtime_error("Modrinth supplied an unsafe JAR filename for project " + projectId +
+            " (version " + versionId + ").");
+        return fileName;
+    }
+
+    json downloadAndValidateModrinthJar(const json& project, const json& version, const json& file,
+                                        const std::string& expectedModId, const std::string& requiredRange,
+                                        const std::string& mcVersion, const std::string& loaderVersion) {
+        const std::string projectId = project.value("id", "");
+        const std::string versionId = version.value("id", "");
+        const std::string versionNumber = version.value("version_number", "");
+        const std::string url = file.value("url", "");
+        const std::string sha1 = file.contains("hashes") && file["hashes"].is_object() ? file["hashes"].value("sha1", "") : "";
+        const uint64_t expectedSize = file.value("size", static_cast<uint64_t>(0));
+        if (projectId.empty() || versionId.empty() || url.rfind("https://", 0) != 0 || sha1.size() != 40 ||
+            !std::all_of(sha1.begin(), sha1.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }) ||
+            !vespera::mods::version_satisfies(versionNumber, requiredRange)) {
+            throw std::runtime_error("Modrinth artifact metadata failed integrity/version checks for " + projectId + ".");
+        }
+        const std::string fileName = safeModArtifactName(file, projectId, versionId);
+        fs::path dest = modsPoolDir / fs::u8path(fileName);
+        std::error_code ec;
+        if (fs::exists(dest, ec) && _stricmp(bcrypt_hash_file(dest, BCRYPT_SHA1_ALGORITHM).c_str(), sha1.c_str()) != 0) {
+            const std::string stem = fs::u8path(fileName).stem().u8string();
+            const std::string ext = fs::u8path(fileName).extension().u8string();
+            dest = modsPoolDir / fs::u8path(stem + ".vespera-" + versionId + ext);
+        }
+        if (!fs::exists(dest, ec) || _stricmp(bcrypt_hash_file(dest, BCRYPT_SHA1_ALGORITHM).c_str(), sha1.c_str()) != 0) {
+            const std::string stage = "Downloading required dependency " + project.value("title", projectId) + " " + versionNumber + "…";
+            setModDownloadStage("downloading", stage, expectedSize);
+            std::string downloadError;
+            uint64_t received = 0;
+            auto onBytes = [&](size_t count) {
+                received += count;
+                updateModDownloadBytes(received, expectedSize, stage);
+            };
+            if (!winhttp_download_verified(url, dest, sha1, true, &cancelDownloadFlag, onBytes, downloadError, expectedSize)) {
+                throw std::runtime_error("Failed to download required mod " + project.value("title", projectId) + ": " +
+                    (downloadError.empty() ? "network or integrity verification failed." : downloadError));
+            }
+        }
+        if (!is_valid_jar_archive(dest, "fabric.mod.json")) {
+            throw std::runtime_error("Downloaded Modrinth file is not a valid Fabric mod JAR: " + dest.filename().string());
+        }
+        json manifest = readFabricModManifest(dest);
+        if (manifest.is_null()) throw std::runtime_error("Downloaded JAR lacks valid fabric.mod.json: " + dest.filename().string());
+        const std::string actualId = manifest.value("id", "");
+        const std::string actualVersion = manifest.value("version", "");
+        if (!expectedModId.empty() && actualId != expectedModId) {
+            throw std::runtime_error("Resolved Modrinth project " + projectId + " contains mod id '" + actualId +
+                "', but Fabric requires '" + expectedModId + "'.");
+        }
+        if (!vespera::mods::version_satisfies(actualVersion, requiredRange)) {
+            throw std::runtime_error("Downloaded " + actualId + " version " + actualVersion + " does not satisfy required range " + requiredRange + ".");
+        }
+        const std::map<std::string, std::string> runtimeVersions = {
+            {"minecraft", mcVersion}, {"fabricloader", loaderVersion},
+            {"java", std::to_string(infer_java_major_cpp(mcVersion, "release", ""))}
+        };
+        auto compatibility = vespera::mods::inspect_fabric_dependencies(manifest, runtimeVersions);
+        for (const auto& problem : compatibility.incompatible) {
+            if (problem.id == "minecraft" || problem.id == "fabricloader" || problem.id == "java") {
+                throw std::runtime_error("Mod " + actualId + " is incompatible: requires " + problem.id + " " + problem.expected +
+                    " but this profile uses " + problem.actual + ".");
+            }
+        }
+        return manifest;
+    }
+
+    void addModToProfileAndState(json& profile, const json& project, const json& version, const json& file,
+                                 const json& manifest, const fs::path& cachedPath) {
+        const std::string id = manifest.value("id", "");
+        const std::string fileName = cachedPath.filename().u8string();
+        if (id.empty() || !fs::exists(cachedPath)) throw std::runtime_error("Cannot register incomplete Fabric mod artifact " + fileName + ".");
+        if (!state.contains("installedMods") || !state["installedMods"].is_array()) state["installedMods"] = json::array();
+        json required = json::array(), incompatible = json::array();
+        for (const auto& req : vespera::mods::read_dependency_section(manifest, "depends", vespera::mods::DependencyKind::required)) {
+            if (req.id != "minecraft" && req.id != "fabricloader" && req.id != "java") required.push_back(req.id);
+        }
+        for (const char* key : {"breaks", "conflicts"}) {
+            for (const auto& req : vespera::mods::read_dependency_section(manifest, key, vespera::mods::DependencyKind::incompatible)) incompatible.push_back(req.id);
+        }
+        const std::string sha256 = bcrypt_hash_file(cachedPath, BCRYPT_SHA256_ALGORITHM);
+        const std::string sha1 = bcrypt_hash_file(cachedPath, BCRYPT_SHA1_ALGORITHM);
+        json record = {
+            {"id", id}, {"slug", project.value("slug", id)}, {"name", project.value("title", id)},
+            {"version", manifest.value("version", version.value("version_number", ""))},
+            {"versionId", version.value("id", "")}, {"modrinthProjectId", project.value("id", "")},
+            {"author", "Modrinth"}, {"category", "library"}, {"mcVersion", profile.value("mcVersion", "")},
+            {"loader", profile.value("loader", "fabric")}, {"fileName", fileName},
+            {"artifactName", file.value("filename", fileName)}, {"enabled", true},
+            {"source", "modrinth_api"}, {"sha256", sha256}, {"sha1", sha1},
+            {"sizeBytes", static_cast<uint64_t>(fs::file_size(cachedPath))}, {"installedAt", iso_timestamp_now()},
+            {"requiredDependencies", required}, {"incompatibleWith", incompatible}, {"license", "Modrinth"}
+        };
+        bool replaced = false;
+        for (auto& old : state["installedMods"]) {
+            if (old.is_object() && old.value("id", "") == id) { old = record; replaced = true; break; }
+        }
+        if (!replaced) state["installedMods"].push_back(record);
+        bool alreadyEnabled = false;
+        if (!profile.contains("enabledModIds") || !profile["enabledModIds"].is_array()) profile["enabledModIds"] = json::array();
+        for (const auto& enabled : profile["enabledModIds"]) if (enabled == id) alreadyEnabled = true;
+        if (!alreadyEnabled) profile["enabledModIds"].push_back(id);
+        saveState();
+    }
+
+    bool registerCompatiblePoolMod(const std::string& expectedModId, const std::string& requiredRange,
+                                   const std::string& projectId, json& profile,
+                                   std::map<std::string, InstalledFabricMod>& installed) {
+        std::error_code ec;
+        if (!fs::is_directory(modsPoolDir, ec)) return false;
+        fs::path bestPath;
+        json bestManifest;
+        for (const auto& entry : fs::directory_iterator(modsPoolDir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || entry.path().extension() != ".jar") continue;
+            json manifest;
+            try { manifest = readFabricModManifest(entry.path()); }
+            catch (...) { continue; }
+            if (manifest.is_null() || manifest.value("id", "") != expectedModId) continue;
+            const std::string candidateVersion = manifest.value("version", "");
+            if (!vespera::mods::version_satisfies(candidateVersion, requiredRange)) continue;
+            if (bestManifest.is_null() || vespera::mods::compare_versions(candidateVersion, bestManifest.value("version", "")) > 0) {
+                bestPath = entry.path();
+                bestManifest = std::move(manifest);
+            }
+        }
+        if (bestPath.empty()) return false;
+        installed[expectedModId] = InstalledFabricMod{bestPath, bestManifest};
+        json project = {{"id", projectId}, {"slug", expectedModId}, {"title", expectedModId}};
+        json version = {{"id", ""}, {"version_number", bestManifest.value("version", "")}};
+        addModToProfileAndState(profile, project, version, json::object(), bestManifest, bestPath);
+        appendLog("[ModManager] Reusing valid cached dependency " + expectedModId + " " +
+            bestManifest.value("version", "") + " from the mods pool; no download needed.");
+        return true;
+    }
+
+    void resolveModrinthProjectDependency(const std::string& projectId, const std::string& expectedModId,
+                                         const std::string& requiredRange, const std::string& pinnedVersionId,
+                                         json& profile, std::map<std::string, InstalledFabricMod>& installed,
+                                         std::map<std::string, std::string>& projectToMod,
+                                         std::set<std::string>& resolvingProjects, std::set<std::string>& resolvingModIds) {
+        if (projectId.empty()) throw std::runtime_error("A required Modrinth dependency has no project ID.");
+        const std::string mcVersion = profile.value("mcVersion", "1.21.4");
+        const std::string loaderVersion = profile.value("loaderVersion", "0.16.10");
+        auto byId = installed.find(expectedModId);
+        if (!expectedModId.empty() && byId == installed.end()) {
+            registerCompatiblePoolMod(expectedModId, requiredRange, projectId, profile, installed);
+            byId = installed.find(expectedModId);
+        }
+        if (!expectedModId.empty() && byId != installed.end()) {
+            const std::string actual = byId->second.manifest.value("version", "");
+            if (vespera::mods::version_satisfies(actual, requiredRange)) return;
+            throw std::runtime_error("Installed mod " + expectedModId + " version " + actual +
+                " is incompatible with required version range " + requiredRange + ". It was left untouched.");
+        }
+        auto installedProject = projectToMod.find(projectId);
+        if (installedProject != projectToMod.end()) {
+            auto found = installed.find(installedProject->second);
+            if (found != installed.end() && (expectedModId.empty() || found->first == expectedModId)) {
+                const std::string actual = found->second.manifest.value("version", "");
+                if (vespera::mods::version_satisfies(actual, requiredRange)) return;
+                throw std::runtime_error("Installed project " + projectId + " provides " + found->first + " " + actual +
+                    ", which does not satisfy " + requiredRange + ". Existing mod files were preserved.");
+            }
+        }
+        const std::string projectKey = projectId + "@" + pinnedVersionId;
+        if (resolvingProjects.count(projectKey)) return;
+        resolvingProjects.insert(projectKey);
+        setModDownloadStage("preparing", "Resolving Fabric dependency " + (expectedModId.empty() ? projectId : expectedModId) + "…");
+
+        HttpResponse projectResponse = winhttp_request("GET", "https://api.modrinth.com/v2/project/" + url_encode_comp(projectId),
+                                                       "", "application/json", "", &cancelDownloadFlag);
+        if (projectResponse.statusCode != 200) {
+            resolvingProjects.erase(projectKey);
+            throw std::runtime_error("Could not fetch Modrinth project metadata for required dependency " + projectId + ".");
+        }
+        json project = json::parse(projectResponse.body, nullptr, false);
+        if (!project.is_object() || project.value("id", "") != projectId) {
+            resolvingProjects.erase(projectKey);
+            throw std::runtime_error("Modrinth returned invalid project metadata for dependency " + projectId + ".");
+        }
+        json version = selectModrinthVersion(projectId, mcVersion, requiredRange, pinnedVersionId);
+        if (!version.contains("files") || !version["files"].is_array() || version["files"].empty()) {
+            resolvingProjects.erase(projectKey);
+            throw std::runtime_error("Compatible Modrinth version " + version.value("version_number", "") + " has no downloadable artifact.");
+        }
+        const json* selectedFile = nullptr;
+        for (const auto& candidate : version["files"]) {
+            if (!candidate.is_object() || candidate.value("primary", false) != true) continue;
+            selectedFile = &candidate; break;
+        }
+        if (!selectedFile) selectedFile = &version["files"][0];
+        const std::string artifactName = safeModArtifactName(*selectedFile, projectId, version.value("id", ""));
+        fs::path cachedPath = modsPoolDir / fs::u8path(artifactName);
+        std::error_code ec;
+        const std::string expectedSha1 = selectedFile->contains("hashes") && (*selectedFile)["hashes"].is_object()
+            ? (*selectedFile)["hashes"].value("sha1", "") : "";
+        if (fs::exists(cachedPath, ec) && (expectedSha1.size() != 40 ||
+            _stricmp(bcrypt_hash_file(cachedPath, BCRYPT_SHA1_ALGORITHM).c_str(), expectedSha1.c_str()) != 0)) {
+            const std::string stem = fs::u8path(artifactName).stem().u8string();
+            const std::string ext = fs::u8path(artifactName).extension().u8string();
+            cachedPath = modsPoolDir / fs::u8path(stem + ".vespera-" + version.value("id", "") + ext);
+        }
+        json manifest = downloadAndValidateModrinthJar(project, version, *selectedFile, expectedModId, requiredRange, mcVersion, loaderVersion);
+        const std::string resolvedModId = manifest.value("id", "");
+        if (resolvingModIds.count(resolvedModId)) {
+            resolvingProjects.erase(projectKey);
+            throw std::runtime_error("Circular required Fabric dependency detected at " + resolvedModId + ".");
+        }
+        resolvingModIds.insert(resolvedModId);
+        installed[resolvedModId] = InstalledFabricMod{cachedPath, manifest};
+        projectToMod[projectId] = resolvedModId;
+
+        std::map<std::string, std::string> installedVersions = {
+            {"minecraft", mcVersion}, {"fabricloader", loaderVersion},
+            {"java", std::to_string(infer_java_major_cpp(mcVersion, "release", ""))}
+        };
+        for (const auto& item : installed) installedVersions[item.first] = item.second.manifest.value("version", "");
+        auto report = vespera::mods::inspect_fabric_dependencies(manifest, installedVersions);
+        for (const auto& problem : report.incompatible) {
+            throw std::runtime_error("Mod " + resolvedModId + " has an incompatible dependency/conflict: " + problem.id +
+                " expected " + problem.expected + ", installed " + problem.actual + ".");
+        }
+        for (const auto& missing : report.missingRequired) {
+            if (missing.id == "minecraft" || missing.id == "fabricloader" || missing.id == "java") {
+                throw std::runtime_error("Mod " + resolvedModId + " requires " + missing.id + " " + missing.expected + ".");
+            }
+            resolveModrinthProjectDependency(modrinthProjectId(missing.id), missing.id, missing.expected, "",
+                                             profile, installed, projectToMod, resolvingProjects, resolvingModIds);
+        }
+
+        if (version.contains("dependencies") && version["dependencies"].is_array()) {
+            for (const auto& dependency : version["dependencies"]) {
+                if (!dependency.is_object()) continue;
+                const std::string type = dependency.value("dependency_type", "required");
+                const std::string depProjectId = dependency.value("project_id", "");
+                const std::string depVersionId = dependency.value("version_id", "");
+                if (type == "incompatible") {
+                    auto installedDep = projectToMod.find(depProjectId);
+                    if (!depProjectId.empty() && installedDep != projectToMod.end()) {
+                        throw std::runtime_error("Mod " + resolvedModId + " is incompatible with installed mod project " + depProjectId + ".");
+                    }
+                } else if (type == "required") {
+                    if (depProjectId.empty() && depVersionId.empty()) throw std::runtime_error("Modrinth declared a required dependency without a project/version ID for " + resolvedModId + ".");
+                    std::string requiredProject = depProjectId;
+                    if (requiredProject.empty()) {
+                        HttpResponse pinned = winhttp_request("GET", "https://api.modrinth.com/v2/version/" + url_encode_comp(depVersionId),
+                                                              "", "application/json", "", &cancelDownloadFlag);
+                        if (pinned.statusCode != 200) throw std::runtime_error("Could not resolve pinned transitive Modrinth dependency " + depVersionId + ".");
+                        json pinnedJson = json::parse(pinned.body, nullptr, false);
+                        if (!pinnedJson.is_object()) throw std::runtime_error("Invalid pinned transitive Modrinth dependency metadata.");
+                        requiredProject = pinnedJson.value("project_id", "");
+                    }
+                    if (requiredProject.empty()) throw std::runtime_error("Could not determine the Modrinth project for a required transitive dependency.");
+                    resolveModrinthProjectDependency(requiredProject, "", "*", depVersionId, profile, installed,
+                                                     projectToMod, resolvingProjects, resolvingModIds);
+                }
+            }
+        }
+        resolvingModIds.erase(resolvedModId);
+        resolvingProjects.erase(projectKey);
+        addModToProfileAndState(profile, project, version, *selectedFile, manifest, cachedPath);
+        projectToMod[projectId] = resolvedModId;
+        appendLog("[ModManager] Resolved required mod " + resolvedModId + " " + manifest.value("version", "") +
+            " for Minecraft " + mcVersion + " (Fabric " + loaderVersion + ").");
+    }
+
+    void ensureProfileModDependencies(json& profile, const fs::path& instanceDir) {
+        if (profile.value("loader", "vanilla") == "vanilla") return;
+        auto installed = scanInstanceMods(instanceDir);
+        std::map<std::string, std::string> projectToMod;
+        for (const auto& item : state.value("installedMods", json::array())) {
+            if (item.is_object() && item.value("modrinthProjectId", "") != "")
+                projectToMod[item.value("modrinthProjectId", "")] = item.value("id", "");
+        }
+        for (const auto& item : state.value("curatedCatalog", json::array())) {
+            const std::string projectId = item.value("modrinthProjectId", "");
+            const std::string id = item.value("id", "");
+            if (!projectId.empty() && installed.count(id)) projectToMod[projectId] = id;
+        }
+        std::set<std::string> resolvingProjects, resolvingModIds;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto it = installed.begin(); it != installed.end(); ++it) {
+                std::map<std::string, std::string> versions = {
+                    {"minecraft", profile.value("mcVersion", "1.21.4")},
+                    {"fabricloader", profile.value("loaderVersion", "0.16.10")},
+                    {"java", std::to_string(infer_java_major_cpp(profile.value("mcVersion", "1.21.4"), "release", ""))}
+                };
+                for (const auto& known : installed) versions[known.first] = known.second.manifest.value("version", "");
+                const auto before = installed.size();
+                const auto report = vespera::mods::inspect_fabric_dependencies(it->second.manifest, versions);
+                for (const auto& issue : report.incompatible) {
+                    throw std::runtime_error("Installed mod " + it->first + " is incompatible with dependency/conflict " + issue.id +
+                        " (requires " + issue.expected + ", found " + issue.actual + ").");
+                }
+                for (const auto& optional : report.optional) {
+                    if (versions.find(optional.id) == versions.end()) appendLog("[ModManager] Optional mod " + optional.id + " is not installed; it will not block launch.");
+                }
+                for (const auto& missing : report.missingRequired) {
+                    if (missing.id == "minecraft" || missing.id == "fabricloader" || missing.id == "java") {
+                        throw std::runtime_error("Installed mod " + it->first + " requires " + missing.id + " " + missing.expected + ".");
+                    }
+                    resolveModrinthProjectDependency(modrinthProjectId(missing.id), missing.id, missing.expected, "", profile,
+                                                     installed, projectToMod, resolvingProjects, resolvingModIds);
+                }
+                if (installed.size() != before) changed = true;
+            }
+        }
+        materializeInstance(profile);
+        saveState();
+        appendLog("[ModManager] Required Fabric dependencies are present and validated for Minecraft " + profile.value("mcVersion", "") + ".");
+    }
+
     fs::path materializeInstance(const json& prof) {
         fs::path instDir = resolveInstanceDir(prof);
         std::error_code ec;
@@ -1621,7 +2076,17 @@ public:
                 fs::path poolFile = modsPoolDir / fn;
                 fs::path instFile = instDir / "mods" / fn;
                 if (enabledSet.count(mid) > 0 && fs::exists(poolFile)) {
-                    if (!fs::exists(instFile)) {
+                    const std::string expectedHash = im.value("sha256", "");
+                    if (!expectedHash.empty()) {
+                        const std::string poolHash = bcrypt_hash_file(poolFile, BCRYPT_SHA256_ALGORITHM);
+                        if (_stricmp(poolHash.c_str(), expectedHash.c_str()) != 0) {
+                            throw std::runtime_error("Managed mod artifact failed SHA-256 verification in the shared pool: " + fn +
+                                ". The existing instance file was preserved.");
+                        }
+                        const bool instanceMatches = fs::exists(instFile) &&
+                            _stricmp(bcrypt_hash_file(instFile, BCRYPT_SHA256_ALGORITHM).c_str(), expectedHash.c_str()) == 0;
+                        if (!instanceMatches) fs::copy_file(poolFile, instFile, fs::copy_options::overwrite_existing, ec);
+                    } else if (!fs::exists(instFile)) {
                         fs::copy_file(poolFile, instFile, fs::copy_options::overwrite_existing, ec);
                     }
                 } else if (enabledSet.count(mid) == 0 && fs::exists(instFile)) {
@@ -3536,6 +4001,7 @@ public:
             }
 
             materializeInstance(prof);
+            ensureProfileModDependencies(prof, resolveInstanceDir(prof));
             saveState();
             refreshTelemetry();
             return {{"result", {{"ok", true}}}, {"snapshot", state}};
@@ -3854,6 +4320,12 @@ public:
                 installMinecraftVersionNative(mcVer, loader, prof.value("loaderVersion", "0.16.10"), false);
             }
 
+            // Repair missing required Fabric dependencies in this profile's own instance before launch.
+            // Materialize first so already-present valid JARs are detected and reused without a fetch.
+            if (loader != "vanilla") {
+                fs::path profileInstance = materializeInstance(prof);
+                ensureProfileModDependencies(prof, profileInstance);
+            }
             updateBackgroundTaskStage("launching", "Configuring Java runtime and validating launch arguments…");
             json prep = buildLaunchPreparation(prof, mode);
             int javaMajor = prep.value("javaMajor", infer_java_major_cpp(mcVer, "release", ""));
