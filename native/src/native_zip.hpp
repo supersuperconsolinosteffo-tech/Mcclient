@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -211,8 +212,38 @@ struct DuplicateClassFinding {
     fs::path secondJar;
 };
 
+inline bool is_module_descriptor_entry(const std::string& name) {
+    static constexpr char suffix[] = "/module-info.class";
+    static constexpr size_t suffixLength = sizeof(suffix) - 1;
+    return name == "module-info.class" ||
+        (name.size() >= suffixLength && name.compare(name.size() - suffixLength, suffixLength, suffix) == 0);
+}
+
+// Return the class path represented by a valid Java multi-release entry, or false for malformed/unsupported MR paths.
+inline bool normalize_multi_release_class_entry(std::string& name) {
+    static constexpr char prefix[] = "META-INF/versions/";
+    static constexpr size_t prefixLength = sizeof(prefix) - 1;
+    if (name.compare(0, prefixLength, prefix) != 0) return true;
+
+    const size_t versionEnd = name.find('/', prefixLength);
+    if (versionEnd == std::string::npos || versionEnd == prefixLength || versionEnd + 1 >= name.size()) return false;
+    uint32_t version = 0;
+    for (size_t i = prefixLength; i < versionEnd; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(name[i]);
+        if (!std::isdigit(ch)) return false;
+        const uint32_t digit = static_cast<uint32_t>(ch - '0');
+        if (version > (std::numeric_limits<uint32_t>::max() - digit) / 10) return false;
+        version = version * 10 + digit;
+    }
+    if (version < 9) return false;
+    name.erase(0, versionEnd + 1);
+    return true;
+}
+
 // Inspect JAR central directories without extracting or modifying cached artifacts.
 // Reports duplicate runtime class entries generically, regardless of Maven group/artifact.
+// module-info.class is a per-JAR descriptor, not an ordinary classpath class; valid MR variants
+// are normalized to their logical class path so cross-JAR class conflicts remain detectable.
 inline std::vector<DuplicateClassFinding> find_duplicate_classes(const std::vector<fs::path>& jars,
                                                                   size_t maxFindings = 32) {
     std::map<std::string, fs::path> firstOwner;
@@ -250,12 +281,8 @@ inline std::vector<DuplicateClassFinding> find_duplicate_classes(const std::vect
             }
             std::string name(reinterpret_cast<const char*>(bytes.data() + cursor + 46), nameLen);
             cursor = static_cast<size_t>(end);
-            if (name.size() < 7 || name.compare(name.size() - 6, 6, ".class") != 0 ||
-                name == "module-info.class" || (name.size() >= 17 && name.compare(name.size() - 17, 17, "/module-info.class") == 0)) continue;
-            if (name.rfind("META-INF/versions/", 0) == 0) {
-                const size_t versionEnd = name.find('/', 18);
-                if (versionEnd != std::string::npos && versionEnd + 1 < name.size()) name.erase(0, versionEnd + 1);
-            }
+            if (name.size() < 7 || name.compare(name.size() - 6, 6, ".class") != 0) continue;
+            if (!normalize_multi_release_class_entry(name) || is_module_descriptor_entry(name)) continue;
             auto owner = firstOwner.find(name);
             if (owner == firstOwner.end()) firstOwner.emplace(name, jar);
             else if (owner->second != jar && findings.size() < maxFindings) findings.push_back({name, owner->second, jar});

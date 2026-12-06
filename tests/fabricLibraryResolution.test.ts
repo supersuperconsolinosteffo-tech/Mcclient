@@ -96,6 +96,40 @@ describe('Fabric/Mojang Maven library resolution', () => {
     }]);
   });
 
+  it('ignores root and multi-release module descriptors but still flags versioned runtime classes', () => {
+    const root = tempDir();
+    const jacksonCore = path.join(root, 'jackson-core.jar');
+    const jacksonDatabind = path.join(root, 'jackson-databind.jar');
+    fs.writeFileSync(jacksonCore, makeZip([
+      { name: 'module-info.class', bytes: Buffer.from('module core') },
+      { name: 'com/fasterxml/jackson/core/JsonFactory.class', bytes: Buffer.from('core') },
+      { name: 'META-INF/versions/9/module-info.class', bytes: Buffer.from('module core 9') },
+    ]));
+    fs.writeFileSync(jacksonDatabind, makeZip([
+      { name: 'module-info.class', bytes: Buffer.from('module databind') },
+      { name: 'com/fasterxml/jackson/databind/ObjectMapper.class', bytes: Buffer.from('databind') },
+      { name: 'META-INF/versions/17/module-info.class', bytes: Buffer.from('module databind 17') },
+    ]));
+    expect(findDuplicateClassesInRuntimeJars([jacksonCore, jacksonDatabind])).toEqual([]);
+
+    const mrA = path.join(root, 'mr-a.jar');
+    const mrB = path.join(root, 'mr-b.jar');
+    fs.writeFileSync(mrA, makeZip([
+      { name: 'META-INF/versions/9/module-info.class', bytes: Buffer.from('module a') },
+      { name: 'META-INF/versions/9/com/example/Versioned.class', bytes: Buffer.from('a 9') },
+      { name: 'META-INF/versions/21/com/example/Versioned.class', bytes: Buffer.from('a 21') },
+      { name: 'META-INF/versions/8/com/example/Unsupported.class', bytes: Buffer.from('too early') },
+    ]));
+    fs.writeFileSync(mrB, makeZip([
+      { name: 'META-INF/versions/17/module-info.class', bytes: Buffer.from('module b') },
+      { name: 'META-INF/versions/17/com/example/Versioned.class', bytes: Buffer.from('b 17') },
+    ]));
+    expect(findDuplicateClassesInRuntimeJars([mrA, mrB])).toEqual([{
+      className: 'com/example/Versioned.class',
+      jars: [mrA, mrB],
+    }]);
+  });
+
   it('parses classifiers and explicit Maven extensions while rejecting unsafe coordinates', () => {
     expect(mavenCoordToRelPath('org.lwjgl:lwjgl:3.3.3:natives-windows')).toBe(
       'org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar',

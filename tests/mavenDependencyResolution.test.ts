@@ -99,4 +99,59 @@ describe('Maven dependency mediation and runtime duplicate-class validation', ()
       { className: 'com/example/Multi.class', jars: ['runtime-a.jar', 'runtime-b.jar'] },
     ]);
   });
+
+  it('ignores Jackson module descriptors in the reported 1.21.4/Fabric classpath but keeps real class conflicts', () => {
+    const asmModules = [
+      'asm', 'asm-analysis', 'asm-commons', 'asm-tree', 'asm-util',
+    ];
+    const asmJars = asmModules.map((module) =>
+      `libraries/org/ow2/asm/${module}/9.7.1/${module}-9.7.1.jar`,
+    );
+    expect(asmJars).toHaveLength(5);
+    expect(asmJars.every((jar) => jar.includes('/9.7.1/'))).toBe(true);
+    expect(asmJars.some((jar) => jar.includes('/9.6/'))).toBe(false);
+
+    const reportedClasspath = [
+      classes('libraries/com/fasterxml/jackson/core/jackson-core.jar', [
+        'module-info.class', 'com/fasterxml/jackson/core/JsonFactory.class',
+        'META-INF/versions/9/module-info.class',
+      ]),
+      classes('libraries/com/fasterxml/jackson/core/jackson-databind.jar', [
+        'module-info.class', 'com/fasterxml/jackson/databind/ObjectMapper.class',
+        'META-INF/versions/17/module-info.class',
+      ]),
+      ...asmJars.map((jar, index) => classes(jar, [
+        'module-info.class', `org/objectweb/asm/Module${index}.class`,
+      ])),
+    ];
+    expect(findDuplicateClasses(reportedClasspath)).toEqual([]);
+
+    expect(findDuplicateClasses([
+      classes('jackson-core.jar', ['com/fasterxml/jackson/core/SharedRuntimeType.class']),
+      classes('jackson-databind.jar', ['com/fasterxml/jackson/core/SharedRuntimeType.class']),
+    ])).toEqual([{
+      className: 'com/fasterxml/jackson/core/SharedRuntimeType.class',
+      jars: ['jackson-core.jar', 'jackson-databind.jar'],
+    }]);
+  });
+
+  it('normalizes valid multi-release variants but ignores invalid MR paths and descriptor variants', () => {
+    expect(findDuplicateClasses([
+      classes('mr-a.jar', [
+        'META-INF/versions/9/module-info.class',
+        'META-INF/versions/9/com/example/Versioned.class',
+        'META-INF/versions/21/com/example/Versioned.class',
+        'META-INF/versions/8/com/example/TooEarly.class',
+        'META-INF/versions/nope/com/example/Malformed.class',
+      ]),
+      classes('mr-b.jar', [
+        'META-INF/versions/17/module-info.class',
+        'META-INF/versions/17/com/example/Versioned.class',
+      ]),
+    ])).toEqual([{
+      className: 'com/example/Versioned.class',
+      jars: ['mr-a.jar', 'mr-b.jar'],
+    }]);
+  });
+
 });

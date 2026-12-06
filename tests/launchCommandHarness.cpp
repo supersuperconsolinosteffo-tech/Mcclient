@@ -75,9 +75,16 @@ int main() {
         {"org.ow2.asm:asm:9.6", "Mojang"},
         {"org.ow2.asm:asm:9.7.1", "Fabric Loader"},
         {"org.ow2.asm:asm-analysis:9.7.1", "Fabric Loader"},
+        {"org.ow2.asm:asm-commons:9.7.1", "Fabric Loader"},
+        {"org.ow2.asm:asm-tree:9.7.1", "Fabric Loader"},
+        {"org.ow2.asm:asm-util:9.7.1", "Fabric Loader"},
     });
-    assert(resolvedAsm.selectedIndices.size() == 2);
+    assert(resolvedAsm.selectedIndices.size() == 5);
     assert(resolvedAsm.selectedIndices[0] == 1);
+    assert(resolvedAsm.selectedIndices[1] == 2);
+    assert(resolvedAsm.selectedIndices[2] == 3);
+    assert(resolvedAsm.selectedIndices[3] == 4);
+    assert(resolvedAsm.selectedIndices[4] == 5);
     assert(resolvedAsm.replacementMessages.size() == 1);
     const auto nativeClassifiers = vespera::resolve_maven_dependencies({
         {"org.example:tool:1.0:linux-x64", "Mojang"},
@@ -103,6 +110,37 @@ int main() {
     assert(duplicateClasses.size() == 1);
     assert(duplicateClasses[0].classEntry == "org/objectweb/asm/ClassReader.class");
     assert(duplicateClasses[0].firstJar == asm96 && duplicateClasses[0].secondJar == asm971);
+
+    const auto jacksonCore = tempRoot / "jackson-core.jar";
+    const auto jacksonDatabind = tempRoot / "jackson-databind.jar";
+    writeJar(jacksonCore, {"module-info.class", "com/fasterxml/jackson/core/JsonFactory.class",
+                           "META-INF/versions/9/module-info.class"});
+    writeJar(jacksonDatabind, {"module-info.class", "com/fasterxml/jackson/databind/ObjectMapper.class",
+                               "META-INF/versions/17/module-info.class"});
+    assert(vespera::native_zip::find_duplicate_classes({jacksonCore, jacksonDatabind}).empty());
+
+    const auto mrA = tempRoot / "mr-a.jar";
+    const auto mrB = tempRoot / "mr-b.jar";
+    writeJar(mrA, {"META-INF/versions/9/module-info.class",
+                   "META-INF/versions/9/com/example/Versioned.class",
+                   "META-INF/versions/21/com/example/Versioned.class",
+                   "META-INF/versions/8/com/example/Unsupported.class"});
+    writeJar(mrB, {"META-INF/versions/17/module-info.class",
+                   "META-INF/versions/17/com/example/Versioned.class"});
+    const auto mrDuplicates = vespera::native_zip::find_duplicate_classes({mrA, mrB});
+    assert(mrDuplicates.size() == 1);
+    assert(mrDuplicates[0].classEntry == "com/example/Versioned.class");
+    assert(mrDuplicates[0].firstJar == mrA && mrDuplicates[0].secondJar == mrB);
+
+    const auto runtimeA = tempRoot / "runtime-a.jar";
+    const auto runtimeB = tempRoot / "runtime-b.jar";
+    writeJar(runtimeA, {"com/example/ActualRuntimeClass.class"});
+    writeJar(runtimeB, {"com/example/ActualRuntimeClass.class"});
+    const auto realDuplicates = vespera::native_zip::find_duplicate_classes({runtimeA, runtimeB});
+    assert(realDuplicates.size() == 1);
+    assert(realDuplicates[0].classEntry == "com/example/ActualRuntimeClass.class");
+    assert(realDuplicates[0].firstJar == runtimeA && realDuplicates[0].secondJar == runtimeB);
+
     std::filesystem::remove_all(tempRoot);
     return 0;
 }

@@ -19,7 +19,7 @@ jobs:
       - name: Check out the exact source commit
         uses: actions/checkout@v4
         with:
-          ref: e540a0dd252d01675b19b71dfb79e864705c0891
+          ref: ${{ github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -43,13 +43,15 @@ jobs:
         run: npm run build:windows
 
       - name: Verify installer format and compare checksums
+        id: verify
         shell: bash
         run: |
           npm run test:verify-artifacts
-          original='c8cca57d28f35e17548437a7d7ff16c67e8df8c115c1926d23b7c2191f26ce81'
+          original='2fc660995c5d377a67fe59164284b4adf7f549189356dea049663dd31c6970fe'
           rebuilt="$(sha256sum release/VesperaClient-1.2.5-win64-setup.exe | cut -d ' ' -f 1)"
           echo "Original installer SHA-256: $original"
           echo "GitHub Actions build SHA-256: $rebuilt"
+          echo "sha256=$rebuilt" >> "$GITHUB_OUTPUT"
           if [[ "$rebuilt" == "$original" ]]; then
             echo 'The rebuilt installer is byte-for-byte identical to the supplied installer.'
           else
@@ -58,21 +60,23 @@ jobs:
           fi
           {
             echo '### Installer checksum comparison'
-            echo "- Original: \`$original\`"
+            echo "- Original local build: \`$original\`"
             echo "- GitHub Actions build: \`$rebuilt\`"
-            echo '- The release asset is built from the pinned source commit; host-generated build data can make the binary hash differ.'
+            echo '- The build is from this workflow run’s pinned commit; host-generated data may change the binary hash.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish installer to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.2.5
-          target_commitish: e540a0dd252d01675b19b71dfb79e864705c0891
+          target_commitish: ${{ github.sha }}
           name: Vespera Client v1.2.5
           body: |
             Windows x64 installer for Vespera Client v1.2.5.
 
-            Built from source commit e540a0dd252d01675b19b71dfb79e864705c0891 on GitHub-hosted infrastructure. Windows runtime launch and main-menu arrival have not been tested.
+            Rebuilt and artifact-verified from source commit ${{ github.sha }} on GitHub-hosted infrastructure. Published installer SHA-256: ${{ steps.verify.outputs.sha256 }}. The output may differ byte-for-byte from earlier builds because generated defaults embed build-host timestamps and environment metadata.
+
+            Windows runtime launch and main-menu arrival have not been tested.
           files: |
             release/VesperaClient-1.2.5-win64-setup.exe
             release/SHA256SUMS.txt

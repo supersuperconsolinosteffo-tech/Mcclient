@@ -123,16 +123,29 @@ export interface DuplicateClassFinding {
 /** Generic duplicate class detection, independent of artifact names or package families. */
 export function findDuplicateClasses(jars: readonly ClasspathJarEntries[]): DuplicateClassFinding[] {
   const ownerByClass = new Map<string, string>();
+  const emittedPairs = new Set<string>();
   const findings: DuplicateClassFinding[] = [];
   for (const jar of jars) {
     for (const rawEntry of jar.classEntries) {
       const entry = rawEntry.replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!entry.endsWith('.class') || entry === 'module-info.class' || entry.endsWith('/module-info.class')) continue;
-      // Multi-release JAR entries are variants within one archive; compare their logical class path.
-      const logical = entry.replace(/^META-INF\/versions\/[0-9]+\//, '');
+      if (!entry.endsWith('.class')) continue;
+
+      let logical = entry;
+      if (entry.startsWith('META-INF/versions/')) {
+        const match = /^META-INF\/versions\/([^/]+)\/(.+)$/.exec(entry);
+        if (!match || !/^[0-9]+$/.test(match[1]) || Number(match[1]) < 9) continue;
+        // Multiple versioned variants in one MR JAR represent one logical class, not duplicates.
+        logical = match[2];
+      }
+      if (logical === 'module-info.class' || logical.endsWith('/module-info.class')) continue;
+
       const owner = ownerByClass.get(logical);
       if (owner && owner !== jar.jarPath) {
-        findings.push({ className: logical, jars: [owner, jar.jarPath] });
+        const pairKey = JSON.stringify([logical, owner, jar.jarPath]);
+        if (!emittedPairs.has(pairKey)) {
+          emittedPairs.add(pairKey);
+          findings.push({ className: logical, jars: [owner, jar.jarPath] });
+        }
       } else {
         ownerByClass.set(logical, jar.jarPath);
       }
